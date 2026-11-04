@@ -308,6 +308,18 @@ class TestConfigSchema(unittest.TestCase):
             validate_puffer_drive_config(args, "test")
 
     @patch("sys.argv", ["pufferl.py"])
+    def test_entropy_anneal_must_not_end_above_its_start(self):
+        args = load_config("puffer_drive")
+        args["train"]["ent_coef_final"] = 0.05
+        validate_puffer_drive_config(args, "test")
+        args["train"]["ent_coef_anneal_end_step"] = 12_000_000_000
+        args["train"]["ent_coef_final"] = 0.002
+        validate_puffer_drive_config(args, "test")
+        args["train"]["ent_coef_final"] = 0.05
+        with self.assertRaisesRegex(pufferlib.APIUsageError, "ent_coef_final"):
+            validate_puffer_drive_config(args, "test")
+
+    @patch("sys.argv", ["pufferl.py"])
     def test_preload_map_cache_requires_use_map_cache(self):
         args = load_config("puffer_drive")
         args["env"]["preload_map_cache"] = True

@@ -19,6 +19,7 @@ class _Trainer:
     amp_context = contextlib.nullcontext()
     config = {"clip_coef": 0.2, "vf_clip_coef": None, "vf_coef": 0.5, "ent_coef": 0.01}
     policy = _NanValuePolicy()
+    ent_coef_now = 0.01
 
 
 def _batch(batch=8):

@@ -459,6 +459,8 @@ class TrainingConfig:
     max_grad_norm: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT)
     normalize_rewards: bool = MISSING
     ent_coef: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT)
+    ent_coef_anneal_end_step: int = _constrained_field(NONNEGATIVE_INT_CONSTRAINT)
+    ent_coef_final: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT)
     use_value_bootstrapping: bool = MISSING
     adam_beta1: float = _constrained_field(PROBABILITY_CONSTRAINT)
     adam_beta2: float = _constrained_field(PROBABILITY_CONSTRAINT)
@@ -807,6 +809,8 @@ def _validate_cross_field_constraints(config, context):
         _raise_config_error(
             context, "train.checkpoint_keep_interval", "must be 0 or a multiple of train.checkpoint_interval"
         )
+    if train["ent_coef_anneal_end_step"] > 0 and train["ent_coef_final"] > train["ent_coef"]:
+        _raise_config_error(context, "train.ent_coef_final", "must not exceed train.ent_coef when annealing")
 
     env = config["env"]
     if env["min_agents_per_env"] > env["max_agents_per_env"]:

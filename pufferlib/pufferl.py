@@ -4,6 +4,7 @@
 
 import contextlib
 import copy
+import math
 import warnings
 
 import pandas as pd
@@ -168,6 +169,7 @@ class PuffeRL:
         # lattice masks (0/1, appended last) are not features: keep them out of the obs statistics
         driver_env = getattr(vecenv, "driver_env", None)
         self.obs_stats_width = obs_space.shape[0] - getattr(driver_env, "lattice_mask_features", 0)
+        self.ent_coef_now = config["ent_coef"]
         # Custom policy attributes live on the base module, not the DDP/compile wrapper.
         unwrapped_policy = base_policy(policy)
         if self.env_continuous and not unwrapped_policy.is_continuous:
@@ -508,6 +510,11 @@ class PuffeRL:
         profile("train", epoch)
         profile("train_misc", epoch, nest=True)
         losses = defaultdict(float)
+        if config["ent_coef_anneal_end_step"] > 0:
+            anneal_progress = min(1.0, _global_agent_steps(self) / config["ent_coef_anneal_end_step"])
+            cosine = 0.5 * (1.0 + math.cos(math.pi * anneal_progress))
+            self.ent_coef_now = config["ent_coef_final"] + (config["ent_coef"] - config["ent_coef_final"]) * cosine
+            losses["ent_coef"] = self.ent_coef_now
         if config["use_rnn"]:
             self._train_ppo_trajectory(losses, profile, epoch)
         else:
@@ -591,7 +598,7 @@ class PuffeRL:
             v_loss = 0.5 * (newvalue - mb_returns) ** 2
             v_loss = v_loss.mean()
         entropy_loss = entropy.mean()
-        loss = pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss
+        loss = pg_loss + config["vf_coef"] * v_loss - self.ent_coef_now * entropy_loss
         if not torch.isfinite(loss):
             raise RuntimeError(
                 f"non-finite PPO loss: policy {pg_loss.item()}, value {v_loss.item()}, entropy {entropy_loss.item()}; "

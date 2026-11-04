@@ -327,6 +327,9 @@ train:
   max_grad_norm: 0.5
   normalize_rewards: false
   ent_coef: 0.01
+  # >0: ent_coef follows a cosine down to ent_coef_final at this agent step, then stays there
+  ent_coef_anneal_end_step: 0
+  ent_coef_final: 0.0
   # enable value bootstrap to simulate infinite time horizon
   use_value_bootstrapping: true
   # ---
