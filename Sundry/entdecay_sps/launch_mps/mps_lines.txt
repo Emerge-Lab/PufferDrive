@@ -1,0 +1,4 @@
+export CUDA_MPS_PIPE_DIRECTORY=/tmp/mps_pipe_$SLURM_JOB_ID CUDA_MPS_LOG_DIRECTORY=/tmp/mps_log_$SLURM_JOB_ID
+mkdir -p $CUDA_MPS_PIPE_DIRECTORY $CUDA_MPS_LOG_DIRECTORY
+nvidia-cuda-mps-control -d && echo "MPS daemon up" || echo "MPS daemon failed to start; heartbeat shares the GPU by time-slicing"
+CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=10 nice -n 19 python scripts/gpu_heartbeat.py &
