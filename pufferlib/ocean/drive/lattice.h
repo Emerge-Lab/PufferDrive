@@ -213,6 +213,10 @@ static int init_lattice_config(Drive *env) {
         || lattice_duration_steps(LATTICE_BACKUP_T_GRID_S, env->dt, &backup_grid_steps) != 0) {
         return lattice_config_error("dt must divide the 1.2 s stop grid and the 0.3 s back-up grid", env->dt);
     }
+    int urgency_max_steps = 0;
+    if (cfg->lon_urgency && lattice_duration_steps(LATTICE_URGENCY_T_MAX_S, env->dt, &urgency_max_steps) != 0) {
+        return lattice_config_error("the urgency duration search exceeds the plan step limit at this dt", env->dt);
+    }
     cfg->lat_cell_count = (cfg->lat_offset_count + 2 + cfg->oncoming_overtake) * cfg->lat_duration_count;
     cfg->lon_slot_count = cfg->lon_urgency ? cfg->lon_urgency_count : cfg->lon_duration_count;
     cfg->lon_speed_cell_count = cfg->lon_speed_count * cfg->lon_slot_count;
@@ -3450,38 +3454,68 @@ static int lattice_lat_cell_ok(Drive *env, const struct LatticeAgent *lattice_ag
     return lattice_check_ok(env, agent, &check);
 }
 
-// shortest duration (dt steps, URGENCY_T_MIN..MAX) keeping quartic accel and jerk within frac of the car's limits
-static int lattice_urgency_speed_steps(
-    const Drive *env,
-    const Agent *agent,
-    const LatticeContext *ctx,
-    float speed_mps,
-    float frac,
-    int first_steps) {
+// per (speed, duration in dt steps) within one context: the comfort levels the quartic meets and its full-check verdict
+typedef struct {
+    unsigned char levels[LATTICE_MAX_LON_SPEEDS][LATTICE_MAX_PLAN_STEPS + 1];
+    unsigned char verdict[LATTICE_MAX_LON_SPEEDS][LATTICE_MAX_PLAN_STEPS + 1];
+} LatticeSpeedPlanMemo;
+
+static void clear_lattice_speed_plan_memo(const Drive *env, LatticeSpeedPlanMemo *memo) {
+    int min_steps = (int) lroundf(LATTICE_URGENCY_T_MIN_S / env->dt);
+    int max_steps = (int) lroundf(LATTICE_URGENCY_T_MAX_S / env->dt);
+    for (int speed_idx = 0; speed_idx < env->lattice.lon_speed_count; speed_idx++) {
+        memset(&memo->levels[speed_idx][min_steps], 0, max_steps - min_steps + 1);
+        memset(&memo->verdict[speed_idx][min_steps], 0, max_steps - min_steps + 1);
+    }
+}
+
+// LATTICE_SPEED_PLAN_SOLVED plus a bit per comfort level whose accel and jerk fractions the quartic stays within
+static unsigned char lattice_speed_plan_levels(const Drive *env, const Agent *agent, const LatticeContext *ctx, float speed_mps, int steps) {
+    const struct LatticeConfig *cfg = &env->lattice;
     float c_throttle = agent->reward_coefs[REWARD_COEF_THROTTLE];
     float c_acc = agent->reward_coefs[REWARD_COEF_ACC];
     float accel0 = ctx->lon_accel0;
-    double accel_low = fminf_inline(frac * ACCEL_LONG_LIMIT[0], accel0) - LATTICE_CHECK_EPS;
-    double accel_high = fmaxf_inline(frac * ACCEL_LONG_LIMIT[1] * c_acc, accel0) + LATTICE_CHECK_EPS;
-    double jerk_low = frac * JERK_LONG[0] * c_throttle - LATTICE_CHECK_EPS;
-    double jerk_high = frac * JERK_LONG[3] * c_throttle + LATTICE_CHECK_EPS;
-    int min_steps = (int) lroundf(LATTICE_URGENCY_T_MIN_S / env->dt);
-    int max_steps = (int) lroundf(LATTICE_URGENCY_T_MAX_S / env->dt);
-    for (int steps = first_steps > min_steps ? first_steps : min_steps; steps <= max_steps; steps++) {
-        float horizon_s = steps * env->dt;
-        double coefs[6];
-        lattice_quartic_speed_coefs(ctx->lon_sigma0, ctx->lon_speed0, accel0, speed_mps, horizon_s, coefs);
-        double jerk_start = lattice_poly_third(coefs, 0.0);
-        double jerk_end = lattice_poly_third(coefs, horizon_s);
-        double accel_end = lattice_poly_point(coefs, horizon_s).second;
-        double vertex_s = coefs[4] != 0.0 ? -coefs[3] / (4.0 * coefs[4]) : 0.0;
-        double accel_vertex
-            = vertex_s > 0.0 && vertex_s < horizon_s ? lattice_poly_point(coefs, vertex_s).second : accel_end;
+    float horizon_s = steps * env->dt;
+    double coefs[6];
+    lattice_quartic_speed_coefs(ctx->lon_sigma0, ctx->lon_speed0, accel0, speed_mps, horizon_s, coefs);
+    double jerk_start = lattice_poly_third(coefs, 0.0);
+    double jerk_end = lattice_poly_third(coefs, horizon_s);
+    double accel_end = lattice_poly_point(coefs, horizon_s).second;
+    double vertex_s = coefs[4] != 0.0 ? -coefs[3] / (4.0 * coefs[4]) : 0.0;
+    double accel_vertex = vertex_s > 0.0 && vertex_s < horizon_s ? lattice_poly_point(coefs, vertex_s).second : accel_end;
+    unsigned char levels = LATTICE_SPEED_PLAN_SOLVED;
+    for (int level = 0; level < cfg->lon_urgency_count; level++) {
+        float frac = cfg->lon_urgency_fracs[level];
+        double accel_low = fminf_inline(frac * ACCEL_LONG_LIMIT[0], accel0) - LATTICE_CHECK_EPS;
+        double accel_high = fmaxf_inline(frac * ACCEL_LONG_LIMIT[1] * c_acc, accel0) + LATTICE_CHECK_EPS;
+        double jerk_low = frac * JERK_LONG[0] * c_throttle - LATTICE_CHECK_EPS;
+        double jerk_high = frac * JERK_LONG[3] * c_throttle + LATTICE_CHECK_EPS;
         int jerk_ok
             = jerk_start >= jerk_low && jerk_start <= jerk_high && jerk_end >= jerk_low && jerk_end <= jerk_high;
         int accel_ok = accel_end >= accel_low && accel_end <= accel_high && accel_vertex >= accel_low
             && accel_vertex <= accel_high;
-        if (jerk_ok && accel_ok) {
+        levels |= (unsigned char) ((jerk_ok && accel_ok) << level);
+    }
+    return levels;
+}
+
+// shortest duration (dt steps, from first_steps within URGENCY_T_MIN..MAX) whose quartic meets the comfort level
+static int lattice_urgency_speed_steps(
+    const Drive *env,
+    const Agent *agent,
+    const LatticeContext *ctx,
+    int speed_idx,
+    int level,
+    int first_steps,
+    LatticeSpeedPlanMemo *memo) {
+    int min_steps = (int) lroundf(LATTICE_URGENCY_T_MIN_S / env->dt);
+    int max_steps = (int) lroundf(LATTICE_URGENCY_T_MAX_S / env->dt);
+    for (int steps = first_steps > min_steps ? first_steps : min_steps; steps <= max_steps; steps++) {
+        unsigned char *levels = &memo->levels[speed_idx][steps];
+        if (*levels == 0) {
+            *levels = lattice_speed_plan_levels(env, agent, ctx, env->lattice.lon_speeds_mps[speed_idx], steps);
+        }
+        if (*levels & (1u << level)) {
             return steps;
         }
     }
@@ -3494,12 +3528,14 @@ static int lattice_build_urgency_speed_cell(
     Drive *env,
     const Agent *agent,
     const LatticeContext *ctx,
-    float speed_mps,
-    float frac,
+    int speed_idx,
+    int level,
     int cell,
     LatticeCheck *check,
-    struct LatticeLonPlan *plan) {
-    int steps = lattice_urgency_speed_steps(env, agent, ctx, speed_mps, frac, 0);
+    struct LatticeLonPlan *plan,
+    LatticeSpeedPlanMemo *memo) {
+    float speed_mps = env->lattice.lon_speeds_mps[speed_idx];
+    int steps = lattice_urgency_speed_steps(env, agent, ctx, speed_idx, level, 0, memo);
     if (steps == 0) {
         // never leave the plan unset: the decode commits what this builds even when the check fails
         int max_steps = (int) lroundf(LATTICE_URGENCY_T_MAX_S / env->dt);
@@ -3527,10 +3563,14 @@ static int lattice_build_urgency_speed_cell(
             ctx->now_step,
             cell);
         check->horizon_steps = steps;
-        if (lattice_check_ok(env, agent, check)) {
+        unsigned char *verdict = &memo->verdict[speed_idx][steps];
+        if (*verdict == LATTICE_CHECK_UNKNOWN) {
+            *verdict = lattice_check_ok(env, agent, check) ? LATTICE_CHECK_PASSED : LATTICE_CHECK_FAILED;
+        }
+        if (*verdict == LATTICE_CHECK_PASSED) {
             return 1;
         }
-        steps = lattice_urgency_speed_steps(env, agent, ctx, speed_mps, frac, steps + 1);
+        steps = lattice_urgency_speed_steps(env, agent, ctx, speed_idx, level, steps + 1, memo);
     }
     return 0;
 }
@@ -3544,7 +3584,8 @@ static int lattice_build_lon_cell(
     int cell,
     const struct LatticeLatPlan *lat_override,
     struct LatticeLonPlan *plan,
-    struct LatticeCheckStart *start_cache) {
+    struct LatticeCheckStart *start_cache,
+    LatticeSpeedPlanMemo *speed_plan_memo) {
     const struct LatticeConfig *cfg = &env->lattice;
     assert(cell != cfg->lon_turn_cell);
     LatticeCheck check = {0};
@@ -3566,15 +3607,7 @@ static int lattice_build_lon_cell(
         check.check_end_speed = 1;
         check.end_speed_mps = speed_mps;
         if (cfg->lon_urgency) {
-            return lattice_build_urgency_speed_cell(
-                env,
-                agent,
-                ctx,
-                speed_mps,
-                cfg->lon_urgency_fracs[slot_idx],
-                cell,
-                &check,
-                plan);
+            return lattice_build_urgency_speed_cell(env, agent, ctx, speed_idx, slot_idx, cell, &check, plan, speed_plan_memo);
         }
         set_lattice_lon_speed_plan(
             plan,
@@ -4389,6 +4422,8 @@ static void compute_lattice_masks(Drive *env, int active_idx, int now_step) {
         : lattice_next_stop_line(env, lattice_agent, agent, ctx.frenet.s).distance_m;
     int forward_allowed = !ctx.reversing && (lattice_agent->gear > 0 || ctx.stopped_exactly);
     struct LatticeCheckStart lon_start = {0};
+    LatticeSpeedPlanMemo speed_plan_memo;
+    clear_lattice_speed_plan_memo(env, &speed_plan_memo);
     for (int cell = 0; cell < cfg->lon_cell_count; cell++) {
         if (cell == cfg->lon_turn_cell) {
             continue;
@@ -4402,7 +4437,7 @@ static void compute_lattice_masks(Drive *env, int active_idx, int now_step) {
             continue;
         }
         struct LatticeLonPlan candidate = {0};
-        int ok = lattice_build_lon_cell(env, lattice_agent, agent, &ctx, cell, NULL, &candidate, &lon_start);
+        int ok = lattice_build_lon_cell(env, lattice_agent, agent, &ctx, cell, NULL, &candidate, &lon_start, &speed_plan_memo);
         mask[lon_cells + cell] = (unsigned char) ok;
         lattice_agent->lon_cell_steps[cell] = (short) (candidate.end_step - candidate.start_step);
         any_lon |= ok;
@@ -4614,7 +4649,9 @@ static void apply_lattice_action(Drive *env, int active_idx, Agent *agent, int n
     }
     if (lon_gate == LATTICE_GATE_NEW) {
         struct LatticeLonPlan candidate = {0};
-        lattice_build_lon_cell(env, lattice_agent, agent, &ctx, lon_cell, NULL, &candidate, NULL);
+        LatticeSpeedPlanMemo speed_plan_memo;
+        clear_lattice_speed_plan_memo(env, &speed_plan_memo);
+        lattice_build_lon_cell(env, lattice_agent, agent, &ctx, lon_cell, NULL, &candidate, NULL, &speed_plan_memo);
         struct LatticeLonPlan *committed = &lattice_agent->lon;
         int same_plan = candidate.kind == committed->kind && candidate.cell == committed->cell && candidate.end_step == committed->end_step
             && candidate.kind != LATTICE_LON_KIND_EMERGENCY;

@@ -609,6 +609,10 @@ static const float LATTICE_TURN_CURVATURE_SCALES[LATTICE_TURN_RADIUS_COUNT] = {1
 #define LATTICE_BACKUP_T_MAX_S 12.0f
 #define LATTICE_URGENCY_T_MIN_S 1.2f // speed plans under env.lattice_lon_urgency search [min, max] in dt steps
 #define LATTICE_URGENCY_T_MAX_S 6.0f
+#define LATTICE_SPEED_PLAN_SOLVED 0x80 // speed plan memo: quartic solved; the low bits mark the comfort levels it meets
+#define LATTICE_CHECK_UNKNOWN 0
+#define LATTICE_CHECK_FAILED 1
+#define LATTICE_CHECK_PASSED 2
 #define LATTICE_COMFORT_ACCEL_MPS2 3.0f
 #define LATTICE_COMFORT_BRAKE_JERK -5.0f
 #define LATTICE_LOW_SPEED_CURVATURE_PEAK 5.77f // max |d''| * S^2 / D of the rest-to-rest quintic

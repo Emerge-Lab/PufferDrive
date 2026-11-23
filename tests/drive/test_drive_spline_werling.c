@@ -2283,39 +2283,44 @@ static int test_hybrid_menu_layout(void) {
     return 0;
 }
 
-static int urgency_steps_at(Drive *env, float speed_mps, float frac) {
+// hybrid menus: speed index = m/s, levels 0 / 1 / 2 = fractions 0.4 / 0.7 / 1.0
+static int urgency_steps_at(Drive *env, int speed_idx, int level) {
     struct LatticeAgent *lattice_agent = &env->lattice_agents[0];
     Agent *agent = &env->agents[env->active_agent_indices[0]];
     LatticeContext ctx = lattice_make_context(env, lattice_agent, agent, env->timestep + 1);
-    return lattice_urgency_speed_steps(env, agent, &ctx, speed_mps, frac, 0);
+    LatticeSpeedPlanMemo memo;
+    clear_lattice_speed_plan_memo(env, &memo);
+    return lattice_urgency_speed_steps(env, agent, &ctx, speed_idx, level, 0, &memo);
 }
 
 // shortest T on the 0.3 s grid with peak accel 1.5|dv|/T and peak jerk 6|dv|/T^2 inside frac of the limits (c = 1)
 static int test_urgency_speed_durations(void) {
     Drive env = make_hybrid_lattice_env(TOWN06, 1, 0.3f);
     place_lattice_agent(&env, 0, STRAIGHT_LANE_TOWN06, 40.0f, 5.0f);
-    EXPECT_EQ_INT(urgency_steps_at(&env, 8.0f, 1.0f), 8);   // 2.4 s: jerk needs 2.12 s
-    EXPECT_EQ_INT(urgency_steps_at(&env, 8.0f, 0.7f), 9);   // 2.7 s: accel 1.75 needs 2.57 s
-    EXPECT_EQ_INT(urgency_steps_at(&env, 8.0f, 0.4f), 15);  // 4.5 s: accel 1.0 needs exactly 4.5 s
-    EXPECT_EQ_INT(urgency_steps_at(&env, 0.0f, 1.0f), 10);  // 3.0 s: end jerk +4 needs 2.74 s
-    EXPECT_EQ_INT(urgency_steps_at(&env, 5.0f, 0.4f), 4);   // hold: the shortest 1.2 s
-    EXPECT_EQ_INT(urgency_steps_at(&env, 12.0f, 1.0f), 14); // 4.2 s: accel needs 4.2 s
-    EXPECT_EQ_INT(urgency_steps_at(&env, 20.0f, 0.4f), 0);  // 15 m/s gently needs 22.5 s
+    EXPECT_EQ_INT(urgency_steps_at(&env, 8, 2), 8);   // 2.4 s: jerk needs 2.12 s
+    EXPECT_EQ_INT(urgency_steps_at(&env, 8, 1), 9);   // 2.7 s: accel 1.75 needs 2.57 s
+    EXPECT_EQ_INT(urgency_steps_at(&env, 8, 0), 15);  // 4.5 s: accel 1.0 needs exactly 4.5 s
+    EXPECT_EQ_INT(urgency_steps_at(&env, 0, 2), 10);  // 3.0 s: end jerk +4 needs 2.74 s
+    EXPECT_EQ_INT(urgency_steps_at(&env, 5, 0), 4);   // hold: the shortest 1.2 s
+    EXPECT_EQ_INT(urgency_steps_at(&env, 12, 2), 14); // 4.2 s: accel needs 4.2 s
+    EXPECT_EQ_INT(urgency_steps_at(&env, 20, 0), 0);  // 15 m/s gently needs 22.5 s
     Agent *agent = slot0_agent(&env);
     agent->reward_coefs[REWARD_COEF_THROTTLE] = 1.25f;
     agent->reward_coefs[REWARD_COEF_ACC] = 1.5f;
-    EXPECT_EQ_INT(urgency_steps_at(&env, 8.0f, 1.0f), 7); // 2.1 s: jerk cap 5 needs 1.90 s, accel cap 3.75 needs 1.2 s
+    EXPECT_EQ_INT(urgency_steps_at(&env, 8, 2), 7); // 2.1 s: jerk cap 5 needs 1.90 s, accel cap 3.75 needs 1.2 s
     agent->reward_coefs[REWARD_COEF_THROTTLE] = 1.0f;
     agent->reward_coefs[REWARD_COEF_ACC] = 1.0f;
     struct LatticeAgent *lattice_agent = &env.lattice_agents[0];
     LatticeContext ctx = lattice_make_context(&env, lattice_agent, agent, env.timestep + 1);
     int cell_8_firm = 2 * env.lattice.lon_speed_count + 8;
     struct LatticeLonPlan plan = {0};
-    EXPECT_TRUE(lattice_build_lon_cell(&env, lattice_agent, agent, &ctx, cell_8_firm, NULL, &plan, NULL));
+    LatticeSpeedPlanMemo memo;
+    clear_lattice_speed_plan_memo(&env, &memo);
+    EXPECT_TRUE(lattice_build_lon_cell(&env, lattice_agent, agent, &ctx, cell_8_firm, NULL, &plan, NULL, &memo));
     EXPECT_NEAR(plan.target_speed_mps, 8.0f, 0.0f);
     EXPECT_EQ_INT(plan.end_step - plan.start_step, 8);
     int cell_20_gentle = 20;
-    EXPECT_FALSE(lattice_build_lon_cell(&env, lattice_agent, agent, &ctx, cell_20_gentle, NULL, &plan, NULL));
+    EXPECT_FALSE(lattice_build_lon_cell(&env, lattice_agent, agent, &ctx, cell_20_gentle, NULL, &plan, NULL, &memo));
     EXPECT_FALSE(lattice_agent->mask[lattice_mask_offset(&env.lattice, LATTICE_FACTOR_LON_CELL) + cell_20_gentle]);
     free_allocated(&env);
     return 0;
@@ -2334,10 +2339,14 @@ static int test_urgency_plans_respect_comfort_caps(void) {
             struct LatticeAgent *lattice_agent = &env.lattice_agents[0];
             LatticeContext ctx = lattice_make_context(&env, lattice_agent, agent, env.timestep + 1);
             ctx.lon_accel0 = start_accels[accel_case];
+            LatticeSpeedPlanMemo memo;
+            clear_lattice_speed_plan_memo(&env, &memo);
             for (int cell = 0; cell < env.lattice.lon_speed_cell_count; cell++) {
-                float speed_mps = env.lattice.lon_speeds_mps[cell % env.lattice.lon_speed_count];
-                float frac = env.lattice.lon_urgency_fracs[cell / env.lattice.lon_speed_count];
-                int steps = lattice_urgency_speed_steps(&env, agent, &ctx, speed_mps, frac, 0);
+                int speed_idx = cell % env.lattice.lon_speed_count;
+                int level = cell / env.lattice.lon_speed_count;
+                float speed_mps = env.lattice.lon_speeds_mps[speed_idx];
+                float frac = env.lattice.lon_urgency_fracs[level];
+                int steps = lattice_urgency_speed_steps(&env, agent, &ctx, speed_idx, level, 0, &memo);
                 if (steps == 0) {
                     continue;
                 }
