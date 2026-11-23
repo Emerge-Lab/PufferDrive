@@ -3177,23 +3177,33 @@ static inline int lattice_sample_step(int sample_idx, int horizon_steps, int sam
     return (2 * sample_idx * horizon_steps + sample_count) / (2 * sample_count);
 }
 
+// steps of the check's samples over its horizon; returns the sample count
+static int lattice_check_sample_steps(const LatticeCheck *check, int *sample_steps) {
+    int horizon_steps = check->horizon_steps < 1 ? 1 : check->horizon_steps;
+    int sample_count = horizon_steps < LATTICE_MASK_SAMPLES ? horizon_steps : LATTICE_MASK_SAMPLES;
+    for (int sample_idx = 0; sample_idx <= sample_count; sample_idx++) {
+        sample_steps[sample_idx] = lattice_sample_step(sample_idx, horizon_steps, sample_count);
+    }
+    return sample_count;
+}
+
 // longitudinal-only part of lattice_check_ok, filling samples up to the first failure: a cheap exact pre-screen
 static int lattice_check_longitudinal_ok(
     const Drive *env,
     const Agent *agent,
     const LatticeCheck *check,
+    int sample_count,
+    const int *sample_steps,
     LatticeLonSample *samples) {
     float dt = env->dt;
     float c_throttle = agent->reward_coefs[REWARD_COEF_THROTTLE];
     float c_acc = agent->reward_coefs[REWARD_COEF_ACC];
     float speed_cap = lattice_speed_cap_mps(env, agent);
-    int horizon_steps = check->horizon_steps < 1 ? 1 : check->horizon_steps;
-    int sample_count = horizon_steps < LATTICE_MASK_SAMPLES ? horizon_steps : LATTICE_MASK_SAMPLES;
     samples[0] = lattice_lon_sample_at(env, check, 0);
     LatticeLonSample previous = samples[0];
     int previous_step = 0;
     for (int sample_idx = 1; sample_idx <= sample_count; sample_idx++) {
-        int step = lattice_sample_step(sample_idx, horizon_steps, sample_count);
+        int step = sample_steps[sample_idx];
         float interval_s = (step - previous_step) * dt;
         samples[sample_idx] = lattice_lon_sample_at(env, check, step);
         LatticeLonSample lon = samples[sample_idx];
@@ -3213,7 +3223,9 @@ static int lattice_check_longitudinal_ok(
 
 static int lattice_check_ok(const Drive *env, const Agent *agent, const LatticeCheck *check) {
     LatticeLonSample samples[LATTICE_MASK_SAMPLES + 1];
-    if (!lattice_check_longitudinal_ok(env, agent, check, samples)) {
+    int sample_steps[LATTICE_MASK_SAMPLES + 1];
+    int sample_count = lattice_check_sample_steps(check, sample_steps);
+    if (!lattice_check_longitudinal_ok(env, agent, check, sample_count, sample_steps, samples)) {
         return 0;
     }
     float dt = env->dt;
@@ -3221,8 +3233,6 @@ static int lattice_check_ok(const Drive *env, const Agent *agent, const LatticeC
     float c_throttle = agent->reward_coefs[REWARD_COEF_THROTTLE];
     float c_acc = agent->reward_coefs[REWARD_COEF_ACC];
     float speed_cap = lattice_speed_cap_mps(env, agent);
-    int horizon_steps = check->horizon_steps < 1 ? 1 : check->horizon_steps;
-    int sample_count = horizon_steps < LATTICE_MASK_SAMPLES ? horizon_steps : LATTICE_MASK_SAMPLES;
     struct LatticeCheckStart *start = check->start_cache;
     LatticeCheckState previous;
     if (start != NULL && start->valid && memcmp(&start->lon, &samples[0], sizeof(LatticeLonSample)) == 0) {
@@ -3243,7 +3253,7 @@ static int lattice_check_ok(const Drive *env, const Agent *agent, const LatticeC
     float s_m = check->start_s_m;
     float sigma_prev = samples[0].sigma_m;
     for (int sample_idx = 1; sample_idx <= sample_count; sample_idx++) {
-        int step = lattice_sample_step(sample_idx, horizon_steps, sample_count);
+        int step = sample_steps[sample_idx];
         float interval_s = (step - previous_step) * dt;
         LatticeLonSample lon = samples[sample_idx];
         float rail_ratio = fabsf(previous.speed) > 1e-3f ? previous.s_dot / previous.speed : 1.0f;
