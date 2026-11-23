@@ -32,7 +32,7 @@ text = open(path).read()
 anchor = '            self.msg = f"Checkpoint saved at update {self.epoch}"\n\n        return logs\n'
 assert text.count(anchor) == 1, "timing anchor"
 line = ('        print("EPOCH_TIMING " + json.dumps({"epoch": self.epoch, "global_step": self.global_step, "wall": time.time(), '
-        '**{name: prof["elapsed"] for name, prof in self.profile.profiles.items() if "elapsed" in prof}}), flush=True)\n')
+        '**{name: prof["elapsed"] for name, prof in self.profile.profiles.items() if "elapsed" in prof}}, default=float), flush=True)\n')
 open(path, "w").write(text.replace(anchor, anchor[: -len("        return logs\n")] + line + "        return logs\n"))
 PY
 done

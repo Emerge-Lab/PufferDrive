@@ -38,9 +38,22 @@ The sample-grid change is inside the noise (it removes duplicated code, kept for
 2 repeats): C step 131.2 / 130.4 ms, observations 54.4 / 54.6 (rail obs 34.8 / 34.5), masks 61.1 / 59.5
 (lon 43.3 / 42.0, lat 15.1 / 14.8), move 7.4 / 7.8, metrics 4.2.
 
-## Measured gains: training (GPU A/B, `tests/gpu_ab.sbatch`)
+## Measured gains: training (GPU A/B, `tests/prebuild_arms.sbatch` + `tests/gpu_ab2.sbatch`)
 
-See below.
+Entdecay's exact training line (`wandb=false`, `train.total_timesteps=21e9`, own data dir) resumed from its final state
+(trainer_state.pt + e7630) in every segment; H200 (h200_public, 16 CPUs, 20 workers x 1024 cars, as the user asked);
+heartbeat in every segment under MPS (10% threads, a fresh MPS daemon per segment); bench copies only: heartbeat
+startup window 0 and one timing line per epoch. Arms: base 6d807a6c vs final 3c7b3bd2 (same machine code as the launch
+sha). Every segment resumes from the same state, so arms are compared on the same epoch numbers (7633 on; the
+2560-step episode gives a 20-epoch cycle). Phases are per-epoch seconds from the trainer's profiled epochs.
+
+| Job (node, order) | base s/epoch (SPS) | final s/epoch (SPS) | paired final - base | env | obs copy | forward | PPO update |
+|---|---|---|---|---|---|---|---|
+| 24176465 (gh109, base then final, 29 epochs) | 43.75 (59.9K) | 40.92 (64.1K) | -2.83 s (SPS x1.069) | 33.12 -> 29.83 | 3.04 -> 0.62 | 3.48 -> 3.26 | 5.04 -> 4.51 |
+| 24176466 (gh109, final then base, 28 epochs) | 45.08 (58.1K) | 41.83 (62.7K) | -3.25 s (SPS x1.078) | 36.45 -> 32.15 | 3.75 -> 0.63 | 3.64 -> 3.33 | 5.23 -> 4.61 |
+
+Not measured: production's layout (H100, 24 CPUs) and its time-sliced heartbeat; with 16 CPUs for 20 workers the
+env share here (~75% of the epoch) is larger than in production (~36%).
 
 ## Tried and dropped
 
@@ -51,3 +64,16 @@ See below.
 - Replacing `torch.multinomial` in the lattice sampler: torch 2.10's one-sample path already uses `_assert_async`
   (no host sync); the saving is a few small kernels.
 - A memo for exactly-stopped cars: only 12% of car-steps, and the mask inputs include time, lights and other cars.
+- L40S for the GPU A/B: the 65,536-row PPO minibatch does not fit in 44 GB.
+
+## Harness notes
+
+- Under MPS, a trainer killed by `timeout` left the next segment's CUDA clients spinning at start; restarting the MPS
+  daemon around each segment fixed it (`tests/gpu_ab2.sbatch`).
+- The per-epoch timing line must serialize numpy scalars (`default=float`); `global_step` is an int64 after resume.
+
+## Launch
+
+`launch/`: `dry.sh` writes the job script (only run_name and tag differ from entdecay's; same account), then
+`CHECK_ONLY=1 EXPECTED_COMMIT=<sha> launch.sh <sha>` runs every guard on a throwaway archive; without CHECK_ONLY it
+archives the sha into the run dir and submits the main job plus 4 afterany continuations.
