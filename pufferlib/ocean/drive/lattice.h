@@ -4940,14 +4940,14 @@ static int write_lattice_plan_obs(Drive *env, int active_idx, float *obs, int ob
     float margin = curvature_limit;
     float v_env_min = 1e9f;
     for (float ahead_m = 0.0f; ahead_m <= LATTICE_OBS_ENVELOPE_WINDOW_M; ahead_m += LATTICE_RAIL_SPACING_M) {
-        LatticeRailPoint point = lattice_rail_at(rail, frenet.s + ahead_m);
+        LatticeRailProfile profile = lattice_rail_profile_at(rail, frenet.s + ahead_m);
         if (ahead_m <= LATTICE_OBS_MARGIN_WINDOW_M) {
-            margin = fminf_inline(margin, curvature_limit - fabsf(point.curvature));
+            margin = fminf_inline(margin, curvature_limit - fabsf(profile.curvature));
         }
-        v_env_min = fminf_inline(v_env_min, point.v_env);
+        v_env_min = fminf_inline(v_env_min, profile.v_env);
     }
     obs[obs_idx++] = LATTICE_OBS_CURVATURE_SCALE_M * margin;
-    obs[obs_idx++] = fminf_inline(lattice_rail_at(rail, frenet.s).v_env, lattice_speed_cap_mps(env, agent))
+    obs[obs_idx++] = fminf_inline(lattice_rail_profile_at(rail, frenet.s).v_env, lattice_speed_cap_mps(env, agent))
         / LATTICE_OBS_SPEED_NORM_MPS;
     obs[obs_idx++] = fminf_inline(v_env_min, lattice_speed_cap_mps(env, agent)) / LATTICE_OBS_SPEED_NORM_MPS;
     int goal_lane = lattice_agent_goal_lane(agent);
