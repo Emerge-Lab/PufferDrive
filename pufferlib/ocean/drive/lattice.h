@@ -3461,6 +3461,9 @@ typedef struct {
 } LatticeSpeedPlanMemo;
 
 static void clear_lattice_speed_plan_memo(const Drive *env, LatticeSpeedPlanMemo *memo) {
+    if (!env->lattice.lon_urgency) {
+        return;
+    }
     int min_steps = (int) lroundf(LATTICE_URGENCY_T_MIN_S / env->dt);
     int max_steps = (int) lroundf(LATTICE_URGENCY_T_MAX_S / env->dt);
     for (int speed_idx = 0; speed_idx < env->lattice.lon_speed_count; speed_idx++) {
