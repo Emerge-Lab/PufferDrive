@@ -200,6 +200,16 @@ class LatticeStructuredHead(nn.Module):
         return torch.cat([parts["lat_gate"], lat, parts["lon_gate"], lon, parts["exit"]], dim=1)
 
 
+class AutocastLayerNorm(nn.LayerNorm):
+    """LayerNorm returning the autocast dtype the next Linear casts to; exact before a ReLU, which commutes with that rounding."""
+
+    def forward(self, x):
+        normed = super().forward(x)
+        if torch.is_autocast_enabled(x.device.type):
+            return normed.to(torch.get_autocast_dtype(x.device.type))
+        return normed
+
+
 class DriveBackbone(nn.Module):
     """
     Neural network backbone
@@ -210,7 +220,7 @@ class DriveBackbone(nn.Module):
     def _create_encoder(self, in_features, out_size):
         layers = [pufferlib.pytorch.layer_init(nn.Linear(in_features, out_size))]
         if self.encoder_layer_norm:
-            layers.append(nn.LayerNorm(out_size))
+            layers.append(AutocastLayerNorm(out_size) if self.encoder_act_cls is nn.ReLU else nn.LayerNorm(out_size))
         layers.append(self.encoder_act_cls())
         layers.append(pufferlib.pytorch.layer_init(nn.Linear(out_size, out_size)))
         return nn.Sequential(*layers)
