@@ -137,6 +137,17 @@ def clean_policy_state_dict(state_dict):
     return {clean_state_key(k): v for k, v in state_dict.items()}
 
 
+def register_shared_observations(vecenv):
+    """Page-lock the workers' shared observation array so its GPU copies are DMA; action.cpu() precedes send(), so each copy ends before workers rewrite it."""
+    if not isinstance(vecenv, pufferlib.vector.Multiprocessing):
+        return None
+    observations = vecenv.buf["observations"]
+    error = torch.cuda.cudart().cudaHostRegister(observations.ctypes.data, observations.nbytes, 0)
+    if int(error) != 0:
+        raise RuntimeError(f"cudaHostRegister of the shared observations failed with CUDA error {int(error)}")
+    return observations
+
+
 def logits_to_float(logits):
     if isinstance(logits, torch.distributions.Normal):
         return torch.distributions.Normal(logits.loc.float(), logits.scale.float())
@@ -208,6 +219,7 @@ class PuffeRL:
                 f"Invalid rollout_dtype {rollout_dtype} for observation dtype {obs_space.dtype}"
             )
         self.compress_observations = rollout_dtype != "float32"
+        self.registered_observations = register_shared_observations(vecenv) if use_cuda else None
 
         self.observations = torch.zeros(
             segments,
@@ -327,6 +339,7 @@ class PuffeRL:
         self.utilization = Utilization()
         self.profile = Profile()
         self.stats = defaultdict(list)
+        self.obs_stats_steps = []  # per rollout step [max, min, mean] on the device, read once per epoch
         self.last_stats = defaultdict(list)
         self.losses = {}
         self.best_score = -float("inf")
@@ -411,9 +424,7 @@ class PuffeRL:
             # dims, appended per env step). Surfaces clipping / unbounded
             # features / normalization regressions in wandb.
             stats_obs = o_device[..., : self.obs_stats_width]
-            self.stats["obs/max"].append(stats_obs.max().item())
-            self.stats["obs/min"].append(stats_obs.min().item())
-            self.stats["obs/mean"].append(stats_obs.mean().item())
+            self.obs_stats_steps.append(torch.stack([stats_obs.max(), stats_obs.min(), stats_obs.mean()]))
 
             profile("eval_forward", epoch)
             with torch.no_grad(), self.amp_context:
@@ -496,6 +507,11 @@ class PuffeRL:
                 self.vecenv.send(action)
 
         profile("eval_misc", epoch)
+        for obs_max, obs_min, obs_mean in torch.stack(self.obs_stats_steps).tolist():
+            self.stats["obs/max"].append(obs_max)
+            self.stats["obs/min"].append(obs_min)
+            self.stats["obs/mean"].append(obs_mean)
+        self.obs_stats_steps.clear()
         self.free_idx = self.total_agents
         self.ep_indices = torch.arange(self.total_agents, dtype=torch.int32)
         self.ep_lengths.zero_()
@@ -855,6 +871,8 @@ class PuffeRL:
         return logs
 
     def close(self):
+        if self.registered_observations is not None:
+            torch.cuda.cudart().cudaHostUnregister(self.registered_observations.ctypes.data)
         self.vecenv.close()
         self.utilization.stop()
         if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
