@@ -569,8 +569,11 @@ class Drive(pufferlib.PufferEnv):
             else:
                 output_sizes = [self.single_action_space.nvec[0]]
 
-            if self.anchor_cpt_path is None:
-                self.anchor_cpt_path = f"models/bc_{self.dynamics_model}_{self.num_maps}.pt"
+            if not self.anchor_cpt_path:
+                if self.dynamics_model == "classic" and float(self.lambda_value) == 0.0:
+                    print("lambda is 0.0 and no anchor checkpoint is set, so KL regularization is off.")
+                    return None, data
+                raise FileNotFoundError("anchor_cpt_path is not set")
 
             try:
                 bc_anchor, metrics = load_bc_policy(

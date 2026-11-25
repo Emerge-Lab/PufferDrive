@@ -682,8 +682,8 @@ def plot_selfplay_behavior_analysis(df, save_path="results/figures/eval_selfplay
         - displacement_error_avg
     """
     CHECKPOINTS_OF_INTEREST = {
-        "models/scaling_cpts/unreg_delta_50k_maps.pt": "unregularized",
-        "models/scaling_cpts/reg_delta_50k_maps_anchor_200_maps.pt": "regularized",
+        "unreg_delta_50k_maps.pt": "unregularized",
+        "reg_delta_50k_maps_anchor_200_maps.pt": "regularized",
     }
 
     df = df[df["mode"] == "scaling_sp_val"].copy()
@@ -2462,8 +2462,8 @@ def plot_three_metric_comparison(df, save_path="results/figures/eval_three_metri
     checkpoint path only, not on sp_maps.
     """
     CHECKPOINTS_OF_INTEREST = {
-        "models/scaling_cpts/unreg_delta_50k_maps.pt": "unregularized",
-        "models/scaling_cpts/reg_delta_50k_maps_anchor_200_maps.pt": "regularized",
+        "unreg_delta_50k_maps.pt": "unregularized",
+        "reg_delta_50k_maps_anchor_200_maps.pt": "regularized",
     }
 
     subplot_specs = [
@@ -2586,12 +2586,12 @@ def generate_main_comparison_latex_table(
       \\usepackage{booktabs}, \\usepackage{graphicx}, \\usepackage{bm}
     """
     CHECKPOINTS_OF_INTEREST = {
-        "models/scaling_cpts/unreg_delta_50k_maps.pt": "Unregularized",
-        "models/scaling_cpts/reg_delta_50k_maps_anchor_200_maps.pt": "Regularized (ours)",
+        "unreg_delta_50k_maps.pt": "Unregularized",
+        "reg_delta_50k_maps_anchor_200_maps.pt": "Regularized (ours)",
     }
     ROW_ORDER = [
-        "models/scaling_cpts/unreg_delta_50k_maps.pt",
-        "models/scaling_cpts/reg_delta_50k_maps_anchor_200_maps.pt",
+        "unreg_delta_50k_maps.pt",
+        "reg_delta_50k_maps_anchor_200_maps.pt",
     ]
 
     # ── Per-mode aggregation ────────────────────────────────────────────────
