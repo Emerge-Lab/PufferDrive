@@ -20,7 +20,7 @@ RECIPE=(
     env.lattice_oncoming_overtake=true env.lattice_turnaround=true
     env.reward_trajectory_consistency=2e-3 env.reward_wait_penalty_frac=7e-4 env.reward_oncoming_penalty_frac=2.5e-4
     env.reward_wait_full_speed_mps=5.0 train.adv_filter_threshold_scale=5e-3 train.update_epochs=2
-    train.learning_rate=4e-4 train.checkpoint_keep_interval=250 env.lattice_exit_mode=policy env.obs_rail_frame=true
+    train.learning_rate=4e-4 env.lattice_exit_mode=policy env.obs_rail_frame=true
     env.lattice_trail_keep_m=60 train.ent_coef_final=0.002 train.ent_coef_anneal_end_step=60000000000
     train.bptt_horizon=$BPTT_HORIZON
 )
@@ -94,7 +94,7 @@ run_smoke() {
         "$VENV/bin/torchrun" --standalone --nproc_per_node "$NUM_GPUS" -m pufferlib.pufferl train puffer_drive_spline_werling_hybrid
         "${RECIPE[@]}" vec.num_envs="$num_envs" env.num_agents="$num_agents"
         train.minibatch_size="$minibatch" train.max_minibatch_size="$minibatch"
-        train.total_timesteps="$total_steps" train.checkpoint_interval="$ckpt_every"
+        train.total_timesteps="$total_steps" train.checkpoint_interval="$ckpt_every" train.checkpoint_keep_interval="$ckpt_every"
         wandb=true wandb_project=pufferdrive wandb_group=vast_smoke run_name="$run_name" tag="vastsmoke$option"
         train.data_dir="$run_dir"
     )
