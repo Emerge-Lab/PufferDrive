@@ -79,8 +79,9 @@ def main():
     if args.kill_resume:
         resume_log = open(os.path.join(args.run_dir, args.log), errors="replace").read()
         resumed = re.search(r"Resumed training from .*?: epoch=(\d+), global_step=(\d+)", resume_log)
-        checks.append(("phase 2 resumed from phase 1's checkpoint", resumed is not None,
-                       f"epoch {resumed.group(1)}, {int(resumed.group(2)) * args.gpus / 1e6:.0f}M steps" if resumed else "no resume line"))
+        resumed_steps = int(resumed.group(2)) * args.gpus if resumed else None
+        checks.append(("phase 2 resumed mid-run from phase 1's checkpoint", resumed is not None and resumed_steps < args.total_steps,
+                       f"epoch {resumed.group(1)}, {resumed_steps / 1e6:.0f}M of {args.total_steps / 1e6:.0f}M steps" if resumed else "no resume line"))
     state_path = os.path.join(args.run_dir, "trainer_state.pt")
     if os.path.exists(state_path):
         reached = torch.load(state_path, map_location="cpu", weights_only=False)["global_step"] * args.gpus
