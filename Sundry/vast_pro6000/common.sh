@@ -6,6 +6,8 @@ KIT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CODE_DIR=$(cd "$KIT_DIR/../.." && pwd)
 WORK_DIR=${WORK_DIR:-/workspace}
 VENV=${VENV:-$WORK_DIR/venv_pd}
+# a training launch's command line starts "<interpreter> <venv>/bin/torchrun --standalone"; shells that only mention it do not
+TRAIN_PROCESS_REGEX="^[^ ]+ $VENV/bin/torchrun --standalone "
 NUM_GPUS=${NUM_GPUS:-4}
 SKIP_SETUP=${SKIP_SETUP:-0}
 ALLOW_FEW_CORES=${ALLOW_FEW_CORES:-0}
