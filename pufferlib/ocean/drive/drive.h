@@ -93,9 +93,8 @@
 // Threshold for data filtering
 #define ADE_THRESHOLD 2.0f
 
-// Dynamics models
+// Dynamics models. Id 1 is unused so delta-local stays 2.
 #define CLASSIC 0
-#define JERK 1
 #define DELTA_LOCAL 2
 // Grid cell size: Depends on resolution of data
 // Formula: 3 * (2 + GRID_CELL_SIZE*sqrt(2)/resolution) => For each entity type in
@@ -126,9 +125,7 @@
     ((ego_dim) + PARTNER_FEATURES * (MAX_AGENTS - 1) + DRIVE_CORNER_OBS +                                              \
      ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS)
 
-// Ego features depend on dynamics model
 #define EGO_FEATURES 12
-#define EGO_FEATURES_JERK 15
 
 #define LAMBDA_CONDITIONING_IDX 0
 #define REWARD_COLLISION_IDX 1
@@ -168,10 +165,6 @@
 #define SPAWN_CAR_LENGTH 4.3f
 #define SPAWN_CAR_WIDTH 1.8f
 #define METER_TO_MILE (1.0f / 1609.344f)
-
-// Jerk action space (for JERK dynamics model)
-static const float JERK_LONG[4] = {-15.0f, -4.0f, 0.0f, 4.0f};
-static const float JERK_LAT[3] = {-4.0f, 0.0f, 4.0f};
 
 // Classic action space. Same grid as pufferflow bicycle_integrate:
 // two independent categoricals, accel ±16 m/s^2, steer ±0.70 rad,
@@ -330,11 +323,9 @@ struct Entity {
     int stopped;
     int removed;
     float a_long;
-    float a_lat;
+    // Successive delta-local action differences. Not a dynamics model.
     float jerk_long;
     float jerk_lat;
-    float steering_angle;
-    float wheelbase;
     // Lambda conditioning (human regularization)
     float lambda;
     // Reward conditioning
@@ -820,11 +811,8 @@ void set_start_position(Drive *env) {
 
         // Dynamics
         e->a_long = 0.0f;
-        e->a_lat = 0.0f;
         e->jerk_long = 0.0f;
         e->jerk_lat = 0.0f;
-        e->steering_angle = 0.0f;
-        e->wheelbase = e->length;
         // Initialize prev_action_* from the agent's actual starting motion so the
         // kinematic constraints don't artificially throttle step 1.
         float speed_init = e->vx * e->heading_x + e->vy * e->heading_y;
@@ -1766,7 +1754,7 @@ void c_close(Drive *env) {
 
 void allocate(Drive *env) {
     init(env);
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = EGO_FEATURES;
     int max_obs = DRIVE_MAX_OBS(ego_dim);
     env->observations = (float *)calloc(env->active_agent_count * max_obs, sizeof(float));
 
@@ -1776,7 +1764,7 @@ void allocate(Drive *env) {
         int action_dim = (env->dynamics_model == DELTA_LOCAL) ? 3 : 2;
         env->actions = (float *)calloc(env->active_agent_count * action_dim, sizeof(float));
     } else { // discrete
-        int actions_per_agent = (env->dynamics_model == DELTA_LOCAL) ? 3 : (env->dynamics_model == CLASSIC) ? 2 : 1;
+        int actions_per_agent = (env->dynamics_model == DELTA_LOCAL) ? 3 : 2;
         env->actions = (float *)calloc(env->active_agent_count * actions_per_agent, sizeof(int));
     }
 
@@ -1997,104 +1985,6 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         agent->heading_y = sinf(agent->heading);
         agent->vx = global_dx / env->dt;
         agent->vy = global_dy / env->dt;
-    } else {
-        // JERK dynamics model
-        // Extract action components
-        float a_long, a_lat;
-        if (env->action_type == 1) { // continuous
-            float (*action_array_f)[2] = (float (*)[2])env->actions;
-
-            // Asymmetric scaling for longitudinal jerk to match discrete action space
-            // Discrete: JERK_LONG = [-15, -4, 0, 4] (more braking than acceleration)
-            float a_long_action = action_array_f[action_idx][0]; // [-1, 1]
-            if (a_long_action < 0) {
-                a_long = a_long_action * (-JERK_LONG[0]); // Negative: [-1, 0] → [-15, 0] (braking)
-            } else {
-                a_long = a_long_action * JERK_LONG[3]; // Positive: [0, 1] → [0, 4] (acceleration)
-            }
-
-            // Symmetric scaling for lateral jerk
-            a_lat = action_array_f[action_idx][1] * JERK_LAT[2];
-        } else { // discrete
-            // Interpret action as a single integer: a = long_idx * num_lat + lat_idx
-            int *action_array = (int *)env->actions;
-            int num_lat = sizeof(JERK_LAT) / sizeof(JERK_LAT[0]);
-            int action_val = action_array[action_idx];
-            int a_long_idx = action_val / num_lat;
-            int a_lat_idx = action_val % num_lat;
-            a_long = JERK_LONG[a_long_idx];
-            a_lat = JERK_LAT[a_lat_idx];
-        }
-
-        // Calculate new acceleration
-        float a_long_new = agent->a_long + a_long * env->dt;
-        float a_lat_new = agent->a_lat + a_lat * env->dt;
-
-        // Make it easy to stop with 0 accel
-        if (agent->a_long * a_long_new < 0) {
-            a_long_new = 0.0f;
-        } else {
-            a_long_new = clip(a_long_new, -5.0f, 2.5f);
-        }
-
-        if (agent->a_lat * a_lat_new < 0) {
-            a_lat_new = 0.0f;
-        } else {
-            a_lat_new = clip(a_lat_new, -4.0f, 4.0f);
-        }
-
-        // Calculate new velocity
-        float v_dot_heading = agent->vx * agent->heading_x + agent->vy * agent->heading_y;
-        float signed_v = copysignf(sqrtf(agent->vx * agent->vx + agent->vy * agent->vy), v_dot_heading);
-        float v_new = signed_v + 0.5f * (a_long_new + agent->a_long) * env->dt;
-
-        // Make it easy to stop with 0 vel
-        if (signed_v * v_new < 0) {
-            v_new = 0.0f;
-        } else {
-            v_new = clip(v_new, -2.0f, 20.0f);
-        }
-
-        // Calculate new steering angle
-        float signed_curvature = a_lat_new / fmaxf(v_new * v_new, 1e-5f);
-        signed_curvature = copysignf(fmaxf(fabsf(signed_curvature), 1e-5f), signed_curvature);
-        float steering_angle = atanf(signed_curvature * agent->wheelbase);
-        float delta_steer = clip(steering_angle - agent->steering_angle, -0.6f * env->dt, 0.6f * env->dt);
-        float new_steering_angle = clip(agent->steering_angle + delta_steer, -0.55f, 0.55f);
-
-        // Update curvature and accel to account for limited steering
-        signed_curvature = tanf(new_steering_angle) / agent->wheelbase;
-        a_lat_new = v_new * v_new * signed_curvature;
-
-        // Calculate resulting movement using bicycle dynamics
-        float d = 0.5f * (v_new + signed_v) * env->dt;
-        float theta = d * signed_curvature;
-        float dx_local, dy_local;
-
-        if (fabsf(signed_curvature) < 1e-5f || fabsf(theta) < 1e-5f) {
-            dx_local = d;
-            dy_local = 0.0f;
-        } else {
-            dx_local = sinf(theta) / signed_curvature;
-            dy_local = (1.0f - cosf(theta)) / signed_curvature;
-        }
-
-        float dx = dx_local * agent->heading_x - dy_local * agent->heading_y;
-        float dy = dx_local * agent->heading_y + dy_local * agent->heading_x;
-
-        // Update everything
-        agent->x += dx;
-        agent->y += dy;
-        agent->jerk_long = (a_long_new - agent->a_long) / env->dt;
-        agent->jerk_lat = (a_lat_new - agent->a_lat) / env->dt;
-        agent->a_long = a_long_new;
-        agent->a_lat = a_lat_new;
-        agent->heading = normalize_heading(agent->heading + theta);
-        agent->heading_x = cosf(agent->heading);
-        agent->heading_y = sinf(agent->heading);
-        agent->vx = v_new * agent->heading_x;
-        agent->vy = v_new * agent->heading_y;
-        agent->steering_angle = new_steering_angle;
     }
 
     return;
@@ -2244,7 +2134,7 @@ static void insert_corner_candidate(int *ids, float *dists, int *count, int inde
 }
 
 void compute_observations(Drive *env) {
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = EGO_FEATURES;
     int max_obs = DRIVE_MAX_OBS(ego_dim);
     memset(env->observations, 0, max_obs * env->active_agent_count * sizeof(float));
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
@@ -2282,19 +2172,8 @@ void compute_observations(Drive *env) {
         obs[8] = ego_entity->length / MAX_VEH_LEN;
         obs[9] = (ego_entity->collision_state > 0) ? 1.0f : 0.0f;
 
-        if (env->dynamics_model == JERK) {
-            obs[10] = ego_entity->steering_angle / M_PI;
-            // Asymmetric normalization for a_long to match action space
-            obs[11] =
-                (ego_entity->a_long < 0) ? ego_entity->a_long / (-JERK_LONG[0]) : ego_entity->a_long / JERK_LONG[3];
-            obs[12] = ego_entity->a_lat / JERK_LAT[2];
-            obs[13] = 0.0f;
-            // Add normalized entity type (VEHICLE=1, PEDESTRIAN=2, CYCLIST=3)
-            obs[14] = ego_entity->type / 3.0f;
-        } else {
-            obs[10] = 0.0f; // Can be deleted later
-            obs[11] = ego_entity->type / 3.0f;
-        }
+        obs[10] = 0.0f; // Can be deleted later
+        obs[11] = ego_entity->type / 3.0f;
         // Relative Pos of other cars. Waymo keeps logged order and the
         // 32-slot cap. A larger spawned fleet keeps the nearest 31 so the
         // observation width does not change between curriculum stages.
@@ -3525,7 +3404,7 @@ void c_step(Drive *env) {
 }
 
 void c_collect_expert_data(Drive *env, float *expert_actions_discrete_out, float *expert_obs_out) {
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = EGO_FEATURES;
     int max_obs = DRIVE_MAX_OBS(ego_dim);
 
     int saved_control_mode = env->control_mode;
@@ -4037,7 +3916,7 @@ void draw_agent_obs(Drive *env, int agent_index, int mode, int obs_only, int las
         return;
     }
 
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = EGO_FEATURES;
     int max_obs = DRIVE_MAX_OBS(ego_dim);
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
     float *agent_obs = &observations[agent_index][0];
@@ -5373,16 +5252,6 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
 
                 DrawText(TextFormat("Acceleration: %.2f m/s^2", accel_value), 10, 110, 20, action_color);
                 DrawText(TextFormat("Steering: %.3f", steer_value), 10, 130, 20, action_color);
-            } else if (env->dynamics_model == JERK) {
-                int action_val = action_array[env->human_agent_idx];
-                int num_lat = 3;
-                int jerk_long_idx = action_val / num_lat;
-                int jerk_lat_idx = action_val % num_lat;
-                float jerk_long_value = JERK_LONG[jerk_long_idx];
-                float jerk_lat_value = JERK_LAT[jerk_lat_idx];
-
-                DrawText(TextFormat("Longitudinal Jerk: %.2f m/s^3", jerk_long_value), 10, 110, 20, action_color);
-                DrawText(TextFormat("Lateral Jerk: %.2f m/s^3", jerk_lat_value), 10, 130, 20, action_color);
             }
         } else { // continuous
             float (*action_array_f)[2] = (float (*)[2])env->actions;

@@ -121,29 +121,6 @@ int demo(const char *map_name, const char *policy_name, int show_grid, int obs_o
 
                 // Encode into single integer: action = accel_idx * 13 + steer_idx
                 actions[env.human_agent_idx] = accel_idx * 13 + steer_idx;
-
-            } else if (env.dynamics_model == JERK) {
-                // Jerk dynamics: longitudinal and lateral jerk
-                // JERK_LONG[4] = {-15.0f, -4.0f, 0.0f, 4.0f}
-                // JERK_LAT[3] = {-4.0f, 0.0f, 4.0f}
-                int jerk_long_idx = 2; // neutral (0.0)
-                int jerk_lat_idx = 1;  // neutral (0.0)
-
-                if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W)) {
-                    jerk_long_idx = 3; // acceleration (4.0)
-                }
-                if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S)) {
-                    jerk_long_idx = 0; // hard braking (-15.0)
-                }
-                if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A)) {
-                    jerk_lat_idx = 2; // left turn (4.0)
-                }
-                if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D)) {
-                    jerk_lat_idx = 0; // right turn (-4.0)
-                }
-
-                // Encode into single integer: action = jerk_long_idx * 3 + jerk_lat_idx
-                actions[env.human_agent_idx] = jerk_long_idx * 3 + jerk_lat_idx;
             }
         }
 

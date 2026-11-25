@@ -58,8 +58,6 @@ static int handler(void *config, const char *section, const char *name, const ch
     } else if (MATCH("env", "dynamics_model")) {
         if (strcmp(value, "\"classic\"") == 0 || strcmp(value, "classic") == 0) {
             env_config->dynamics_model = 0; // CLASSIC
-        } else if (strcmp(value, "\"jerk\"") == 0 || strcmp(value, "jerk") == 0) {
-            env_config->dynamics_model = 1; // JERK
         } else if (strcmp(value, "\"delta_local\"") == 0 || strcmp(value, "delta_local") == 0) {
             env_config->dynamics_model = 2; // DELTA_LOCAL
         } else {

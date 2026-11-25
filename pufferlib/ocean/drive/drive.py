@@ -31,7 +31,7 @@ class RegMode(IntEnum):
     KL_ANCHOR = 2
 
 
-DYNAMICS_MODEL_MAP = {"classic": 0, "jerk": 1, "delta_local": 2}
+DYNAMICS_MODEL_MAP = {"classic": 0, "delta_local": 2}
 CONTROLLER_MAP = {
     "static": 0,
     "policy": 1,
@@ -134,7 +134,7 @@ class Drive(pufferlib.PufferEnv):
         self.terminate_on_failure = int(terminate_on_failure)
 
         # Observation space calculation
-        self.ego_features = binding.EGO_FEATURES_JERK if dynamics_model == "jerk" else binding.EGO_FEATURES
+        self.ego_features = binding.EGO_FEATURES
 
         # Extract observation shapes from constants
         # These need to be defined in C, since they determine the shape of the arrays
@@ -220,11 +220,8 @@ class Drive(pufferlib.PufferEnv):
                 self.single_action_space = gymnasium.spaces.MultiDiscrete(
                     [binding.NUM_DX_BINS, binding.NUM_DY_BINS, binding.NUM_YAW_BINS]
                 )
-            elif dynamics_model == "jerk":
-                # Joint action space (assume dependence) - 4 longitudinal × 3 lateral = 12
-                self.single_action_space = gymnasium.spaces.MultiDiscrete([4 * 3])
             else:
-                raise ValueError(f"dynamics_model must be 'classic', 'delta_local' or 'jerk'. Got: {dynamics_model}")
+                raise ValueError(f"dynamics_model must be 'classic' or 'delta_local'. Got: {dynamics_model}")
         elif action_type == "continuous":
             self.single_action_space = gymnasium.spaces.Box(low=-1, high=1, shape=(2,), dtype=np.float32)
         else:

@@ -56,7 +56,7 @@ struct DriveNet {
 DriveNet *init_drivenet(Weights *weights, int num_agents, int dynamics_model) {
     DriveNet *net = calloc(1, sizeof(DriveNet));
     // Use constants directly from drive.h
-    int ego_dim = (dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = EGO_FEATURES;
     int max_partners = MAX_AGENTS - 1;
     int max_road_obs = MAX_ROAD_SEGMENT_OBSERVATIONS;
     int partner_features = PARTNER_FEATURES;
@@ -66,17 +66,19 @@ DriveNet *init_drivenet(Weights *weights, int num_agents, int dynamics_model) {
     int road_feat_onehot = road_features + 6; // one-hot extra 6 features for road
 
     // Determine action space size based on dynamics model
-    int action_size, logit_sizes[2];
+    int action_size, logit_sizes[3];
     int action_dim;
-    if (dynamics_model == CLASSIC) {
+    if (dynamics_model == DELTA_LOCAL) {
+        logit_sizes[0] = NUM_DX_BINS;
+        logit_sizes[1] = NUM_DY_BINS;
+        logit_sizes[2] = NUM_YAW_BINS;
+        action_size = NUM_DX_BINS + NUM_DY_BINS + NUM_YAW_BINS;
+        action_dim = 3;
+    } else { // CLASSIC
         logit_sizes[0] = NUM_ACCEL_BINS;
         logit_sizes[1] = NUM_STEER_BINS;
         action_size = NUM_ACCEL_BINS + NUM_STEER_BINS;
         action_dim = 2;
-    } else {                 // JERK
-        action_size = 4 * 3; // Joint action space (4 longitudinal × 3 lateral = 12)
-        logit_sizes[0] = 4 * 3;
-        action_dim = 1;
     }
 
     net->num_agents = num_agents;

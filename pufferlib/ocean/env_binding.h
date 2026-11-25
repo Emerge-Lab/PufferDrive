@@ -1101,14 +1101,8 @@ static PyObject *vec_collect_expert_data(PyObject *self, PyObject *args) {
     for (int i = 0; i < vec->num_envs; i++) {
         Env *env = vec->envs[i];
         int num_agents = env->active_agent_count;
-        int discrete_action_dim =
-            (env->dynamics_model == DELTA_LOCAL) ? 3 : (env->dynamics_model == CLASSIC) ? 2 : 1;
-
-        int ego_dim;
-        if (env->dynamics_model == JERK)
-            ego_dim = EGO_FEATURES_JERK;
-        else 
-            ego_dim = EGO_FEATURES;
+        int discrete_action_dim = (env->dynamics_model == DELTA_LOCAL) ? 3 : 2;
+        int ego_dim = EGO_FEATURES;
         int max_obs = DRIVE_MAX_OBS(ego_dim);
 
         float *env_actions_discrete =
@@ -1237,8 +1231,7 @@ PyMODINIT_FUNC PyInit_binding(void) {
     PyModule_AddIntConstant(m, "PARTNER_FEATURES", PARTNER_FEATURES);
     PyModule_AddIntConstant(m, "CORNER_VIEWS", CORNER_VIEWS);
     PyModule_AddIntConstant(m, "CORNER_PARTNERS", CORNER_PARTNERS);
-    PyModule_AddIntConstant(m, "EGO_FEATURES", EGO_FEATURES); // Default
-    PyModule_AddIntConstant(m, "EGO_FEATURES_JERK", EGO_FEATURES_JERK);
+    PyModule_AddIntConstant(m, "EGO_FEATURES", EGO_FEATURES);
 
     return m;
 }
