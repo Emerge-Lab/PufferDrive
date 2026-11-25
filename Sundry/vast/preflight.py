@@ -42,9 +42,12 @@ def check_gpus(gpu_count, failures):
     if len(rows) < gpu_count:
         failures.append(f"{len(rows)} GPUs visible, need {gpu_count}")
         return
-    arch = "sm_" + rows[0][3].replace(".", "")
-    if arch not in torch.cuda.get_arch_list():
-        failures.append(f"torch {torch.__version__} has no {arch} kernels ({torch.cuda.get_arch_list()})")
+    major, minor = rows[0][3].split(".")
+    # a cubin for sm_XY runs on any GPU of compute X.Z with Z >= Y
+    runnable = [arch for arch in torch.cuda.get_arch_list() if arch[3:-1] == major and int(arch[-1]) <= int(minor)]
+    arch = runnable[-1] if runnable else f"sm_{major}{minor}"
+    if not runnable:
+        failures.append(f"torch {torch.__version__} has no kernels for compute {major}.{minor} ({torch.cuda.get_arch_list()})")
     if torch.cuda.device_count() < gpu_count:
         failures.append(f"torch sees {torch.cuda.device_count()} GPUs")
         return
