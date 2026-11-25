@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import time
+import zipfile
 from datetime import datetime, timezone
 
 VASTAI = os.path.expanduser("~/.local/bin/vastai")
@@ -48,6 +49,9 @@ class Watch:
         partial_path = local_path + ".partial"
         result = run(["scp", "-q", "-P", port, *SSH_OPTIONS, f"{user_host}:{remote_path}", partial_path], COPY_SECONDS)
         if result.returncode != 0:
+            return False
+        # torch.save writes a zip archive; a bad CRC means a broken copy, so the previous good copy is kept
+        if local_path.endswith(".pt") and zipfile.ZipFile(partial_path).testzip() is not None:
             return False
         os.replace(partial_path, local_path)
         return True
@@ -112,6 +116,7 @@ class Watch:
             self.log("training not running and not finished: relaunching")
             relaunch = self.ssh(target, f"bash {STATE_DIR}/launch_100b.sh", RELAUNCH_SECONDS)
             self.log(("relaunch output: " if relaunch.returncode == 0 else "ALERT relaunch failed: ") + " | ".join(relaunch.stdout.strip().splitlines()[-3:]))
+            state = self.box_state(target) or state
         if int(state.get("disk_free_gb") or 0) < MIN_FREE_DISK_GB:
             self.log(f"ALERT only {state.get('disk_free_gb')} GB free on the box")
         progress = self.wandb_progress()
