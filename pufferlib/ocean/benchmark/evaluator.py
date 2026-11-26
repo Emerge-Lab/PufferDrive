@@ -822,7 +822,6 @@ class Evaluator:
     def __init__(self, configs, logger=None):
         self.configs = configs
         self.logger = logger
-        self.sim_steps = 90
         self.self_play_stats = None
         self.human_replay_stats = None
         self.sp_env = None
@@ -830,6 +829,13 @@ class Evaluator:
         self.render_env_idx = 0  # Which of the vecenvs to use for rendering
         self.inference_lambda_values = [0.0, 0.01, 0.05, 0.2]
         self.lambda_sweep_results = {}  # {lambda_val: collision_rate}
+        # Human replay follows the logged trajectories, which are 91 steps.
+        self.sim_steps = 90
+        eval_cfg = configs.get("eval", {})
+        # Self-play videos record this many steps. The ini value is the length.
+        self.sp_sim_steps = int(
+            eval_cfg.get("render_episode_length", eval_cfg.get("stage2_episode_length", self.sim_steps))
+        )
 
         self._unpack_eval_configs(configs)
 
@@ -866,6 +872,9 @@ class Evaluator:
         self.hr_eval_config["env"]["goal_behavior"] = 0  # Remove and terminate at goal
         self.sp_eval_config = copy.deepcopy(eval_config)
         self.sp_eval_config["env"]["control_mode"] = "control_agents"
+        # The self-play episode has to cover the rendered steps. Human replay
+        # keeps the logged horizon above.
+        self.sp_eval_config["env"]["episode_length"] = self.sp_sim_steps
         self.render_select_mode = self.configs["eval"]["render_select_mode"]
         self.render_sp_rollout = self.configs["eval"]["render_self_play_eval"]
         self.render_hr_rollout = self.configs["eval"]["render_human_replay_eval"]
@@ -973,7 +982,8 @@ class Evaluator:
             )
 
         info_list = []
-        for time_idx in range(self.sim_steps):
+        n_steps = self.sp_sim_steps if mode == "self_play" else self.sim_steps
+        for time_idx in range(n_steps):
             if mode == "human_replay" and not terminals[render_env_idx]:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
             elif mode == "self_play" and render_env_idx is not None:

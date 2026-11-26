@@ -4947,6 +4947,15 @@ static void write_gl_frame_flipped(int fd, unsigned char *ptr, int width, int he
 }
 #endif
 
+// Separate from rand(). Eval calls srand(seed), which would repeat the same car.
+static int random_choice(int n) {
+    static unsigned state = 0;
+    if (state == 0)
+        state = (unsigned)time(NULL) | 1u;
+    state = state * 1664525u + 1013904223u;
+    return (int)(state % (unsigned)n);
+}
+
 void c_render(Drive *env, int view_mode, int draw_traces) {
 
     // Create client on first render call
@@ -4985,7 +4994,7 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
                         }
                     }
                 }
-                if (!client->follow_ready || env->timestep <= env->init_steps || !current_ok) {
+                if (!client->follow_ready || !current_ok) {
                     int choices[ACTOR_CAP];
                     int nchoices = 0;
                     for (int i = 0; i < env->active_agent_count && nchoices < ACTOR_CAP; i++) {
@@ -4995,7 +5004,7 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
                         choices[nchoices++] = idx;
                     }
                     if (nchoices > 0) {
-                        client->follow_agent = choices[rand() % nchoices];
+                        client->follow_agent = choices[random_choice(nchoices)];
                         client->follow_ready = 1;
                     }
                 }
