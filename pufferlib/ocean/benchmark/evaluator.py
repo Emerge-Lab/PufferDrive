@@ -806,6 +806,20 @@ class WOSACEvaluator:
             plt.savefig(f"trajectory_comparison_agent_{agent_idx}.png")
 
 
+def _weighted_mean(logs, key):
+    total = 0.0
+    weight = 0.0
+    for log in logs:
+        if not log or key not in log or log.get("n", 0) <= 0:
+            continue
+        w = float(log["n"])
+        total += float(log[key]) * w
+        weight += w
+    if weight <= 0.0:
+        return None
+    return total / weight
+
+
 class Evaluator:
     """Evaluates policies in self_play or human_replay mode, with optional rendering.
 
@@ -824,6 +838,7 @@ class Evaluator:
         self.logger = logger
         self.self_play_stats = None
         self.human_replay_stats = None
+        self.carla_eval_stats = None
         self.sp_env = None
         self.hr_env = None
         self.render_env_idx = 0  # Which of the vecenvs to use for rendering
@@ -878,6 +893,51 @@ class Evaluator:
         self.render_select_mode = self.configs["eval"]["render_select_mode"]
         self.render_sp_rollout = self.configs["eval"]["render_self_play_eval"]
         self.render_hr_rollout = self.configs["eval"]["render_human_replay_eval"]
+
+    def carla_rate_config(self):
+        """Carla towns, 128 cars per loaded map, fixed episode length.
+
+        This is the logged rate rollout. It does not follow the training
+        episode length, and it does not record the self-play video.
+        """
+        eval_config = copy.deepcopy(self.configs)
+        spec = eval_config["eval"]
+        stage2 = self.configs.get("stage2") or {}
+        env = eval_config["env"]
+        for key in (
+            "goal_behavior",
+            "goal_radius",
+            "goal_distance_min",
+            "goal_distance_max",
+            "termination_mode",
+            "terminate_on_failure",
+            "reward_vehicle_collision",
+            "reward_offroad_collision",
+            "reward_goal",
+            "target_speed",
+            "speed_reward_weight",
+            "speed_reward_sigma",
+            "accel_penalty",
+        ):
+            if key in stage2:
+                env[key] = stage2[key]
+        env["map_dir"] = spec["carla_eval_map_dir"]
+        env["num_maps"] = int(spec["carla_eval_num_maps"])
+        env["num_agents"] = int(spec["carla_eval_num_agents"])
+        env["spawn_agents"] = int(spec["carla_eval_spawn_agents"])
+        env["episode_length"] = int(spec["carla_eval_episode_length"])
+        env["goal_radius"] = float(spec.get("stage2_goal_radius", env.get("goal_radius", 5.0)))
+        env["goal_distance_min"] = float(spec.get("stage2_goal_distance_min", env.get("goal_distance_min", 20.0)))
+        env["goal_distance_max"] = float(spec.get("stage2_goal_distance_max", env.get("goal_distance_max", 50.0)))
+        env["control_mode"] = "control_agents"
+        env["fix_lambdas"] = True
+        env["fix_rewards"] = True
+        env["async_resets"] = False
+        env["obs_partner_noise_speed"] = 0.0
+        env["obs_partner_noise_pos"] = 0.0
+        backend = spec.get("backend", "PufferEnv")
+        eval_config["vec"] = dict(backend=backend, num_envs=1)
+        return eval_config
 
     def _apply_stage2_eval(self, eval_config):
         """Carla towns, spawned cars, and one fixed episode length."""
@@ -958,7 +1018,19 @@ class Evaluator:
             self.human_replay_stats = env_statistics
             self.human_replay_stats[0]["render_env_idx"] = render_env_idx
 
-    def _run_rollout(self, policy, env, mode, render_env_idx=None, per_env_logs=False, view_mode=None):
+    def rollout_carla_rates(self, policy, env):
+        """Policy rollout on the fixed Carla fleet. No video."""
+        n_steps = int(self.configs["eval"]["carla_eval_episode_length"])
+        self.carla_eval_stats = self._run_rollout(
+            policy,
+            env,
+            "self_play",
+            render_env_idx=None,
+            per_env_logs=True,
+            n_steps=n_steps,
+        )
+
+    def _run_rollout(self, policy, env, mode, render_env_idx=None, per_env_logs=False, view_mode=None, n_steps=None):
         """Run a single rollout. If render_env_idx is not None, render that env."""
         from pufferlib.ocean.drive.drive import RenderView
 
@@ -982,7 +1054,8 @@ class Evaluator:
             )
 
         info_list = []
-        n_steps = self.sp_sim_steps if mode == "self_play" else self.sim_steps
+        if n_steps is None:
+            n_steps = self.sp_sim_steps if mode == "self_play" else self.sim_steps
         for time_idx in range(n_steps):
             if mode == "human_replay" and not terminals[render_env_idx]:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
@@ -1163,5 +1236,19 @@ class Evaluator:
                 stats["eval/sp_mean_did_collide"] = float(np.mean(did_collide))
                 stats["eval/sp_score"] = float(np.mean([log["score"] for log in populated]))
                 stats["eval/sp_num_agents"] = float(np.mean([log["n"] for log in populated]))
+
+        if self.carla_eval_stats is not None:
+            populated = [log for log in self.carla_eval_stats if log and log.get("n", 0) > 0]
+            # safe_cruising_rate is the mean safe_cruising_score on this rollout:
+            # incident-free cars score (1 - speeding) * free-flow, and the others score 0.
+            rates = {
+                "eval/carla_collision_rate": "collision_rate",
+                "eval/carla_offroad_rate": "offroad_rate",
+                "eval/carla_safe_cruising_rate": "safe_cruising_score",
+            }
+            for out_key, src_key in rates.items():
+                value = _weighted_mean(populated, src_key)
+                if value is not None:
+                    stats[out_key] = value
 
         return stats

@@ -239,13 +239,33 @@ class PuffeRL:
         if self.reg_mode == "kl_anchor" and self.bc_anchor is None:
             self.reg_mode = None
         self.resample_freq_epoch = self.vecenv.driver_env.resample_frequency / self.vecenv.driver_env.episode_length
-        self.curriculum_stage = 1
+        spec = (full_args or {}).get("curriculum") or {}
+        stage1_on = _curriculum_stage1_enabled(spec)
+        self.curriculum_stage = 1 if stage1_on else 2
         self.curriculum_switch_step = 0
         if full_args is not None:
-            full_args["curriculum_stage"] = 1
+            full_args["curriculum_stage"] = self.curriculum_stage
         self.curriculum_episode_length = int(self.vecenv.driver_env.episode_length)
+        self.curriculum_agents_per_map = None
+        self.curriculum_agent_budget = None
+        self._pending_agents_per_map = None
+        self._adv_epoch = -1
+        self._density_adv_epoch = -1
         if full_args is not None and full_args.get("curriculum"):
-            full_args["curriculum_base_env"] = dict(full_args["env"])
+            full_args.setdefault("curriculum_base_env", dict(full_args["env"]))
+        if self.curriculum_stage >= 2:
+            self.curriculum_agent_budget = int(self.vecenv.driver_env.num_agents)
+            spawn = int((full_args or {}).get("env", {}).get("spawn_agents", 0) or 0)
+            if spawn > 0:
+                self.curriculum_agents_per_map = spawn
+            start = int(spec.get("episode_length_start", self.curriculum_episode_length))
+            end = int(spec.get("episode_length_end", start))
+            print(
+                f"Curriculum stage 1 off. Carla from step 0. "
+                f"Episode length {start} -> {end}. "
+                f"{spawn} cars per map, {self.curriculum_agent_budget} cars in each environment.",
+                flush=True,
+            )
 
         # Lambda conditioning
         self.lambda_obs_idx = self.vecenv.driver_env.lambda_obs_idx
@@ -276,6 +296,8 @@ class PuffeRL:
 
         config = self.config
         device = config["device"]
+
+        self._apply_pending_agent_density()
 
         if config["use_rnn"]:
             for k in self.lstm_h:
@@ -711,8 +733,19 @@ class PuffeRL:
                 self.evaluator.sp_env.close()
                 self.evaluator.log_videos(eval_mode="self_play", epoch=self.epoch)
 
+            if self.config["eval"].get("carla_eval"):
+                carla_env = None
+                try:
+                    carla_env = load_env("puffer_drive", self.evaluator.carla_rate_config())
+                    self.evaluator.rollout_carla_rates(self.uncompiled_policy, carla_env)
+                except Exception as e:
+                    print(f"Carla eval failed (non-fatal): {e}")
+                finally:
+                    if carla_env is not None:
+                        carla_env.close()
+
             # Get statistics
-            if human_replay_eval or self_play_eval:
+            if human_replay_eval or self_play_eval or self.config["eval"].get("carla_eval"):
                 eval_statistics = self.evaluator.collect_stats()
                 self.eval_stats.update(eval_statistics)
                 del self.evaluator
@@ -736,16 +769,19 @@ class PuffeRL:
                 pufferlib.utils.run_wosac_eval_in_subprocess(self.config, self.logger, self.global_step)
 
     def _maybe_advance_curriculum(self, logs):
-        """Switch to Carla once, then grow the episode length to the ini end.
+        """Switch to Carla once, then grow episode length and cars per map.
 
-        The policy and rollout buffers stay. Stage 2 has to keep the same
-        observation width and the same agent count. The length change is
-        written onto the live simulators, so the vecenv is not rebuilt again.
+        The policy weights stay. Episode length follows training progress.
+        Cars per map go up by one step when the mean absolute advantage is
+        below the curriculum threshold. That reload happens on the next
+        rollout, and the number of map copies falls so the experience buffer
+        still fits.
         """
         if self.full_args is None or not self.full_args.get("curriculum"):
             return
         if self.curriculum_stage >= 2:
             self._apply_curriculum_episode_length(logs)
+            self._schedule_agent_density(logs)
             return
         spec = self.full_args.get("curriculum") or {}
         stage2 = self.full_args.get("stage2") or {}
@@ -784,20 +820,29 @@ class PuffeRL:
         self.curriculum_stage = 2
         self.full_args["curriculum_stage"] = 2
         self.curriculum_episode_length = None
+        self.curriculum_agent_budget = int(self.vecenv.driver_env.num_agents)
+        self.curriculum_agents_per_map = int(self.full_args["env"].get("spawn_agents", 0))
+        # The advantage in hand was measured on stage 1. Wait for a Carla update.
+        self._density_adv_epoch = int(getattr(self, "_adv_epoch", -1))
         self._apply_curriculum_episode_length(logs)
+        self._schedule_agent_density(logs)
 
-    def _apply_curriculum_episode_length(self, logs):
-        spec = self.full_args.get("curriculum") or {}
-        start = int(spec.get("episode_length_start", 110))
-        end = int(spec.get("episode_length_end", start))
+    def _curriculum_progress(self, logs):
         total = int(self.config["total_timesteps"])
         step = int(logs.get("agent_steps", self.global_step))
         span = max(1, total - int(self.curriculum_switch_step))
         progress = (step - int(self.curriculum_switch_step)) / span
         if progress < 0.0:
-            progress = 0.0
-        elif progress > 1.0:
-            progress = 1.0
+            return 0.0
+        if progress > 1.0:
+            return 1.0
+        return progress
+
+    def _apply_curriculum_episode_length(self, logs):
+        spec = self.full_args.get("curriculum") or {}
+        start = int(spec.get("episode_length_start", 110))
+        end = int(spec.get("episode_length_end", start))
+        progress = self._curriculum_progress(logs)
         length = start + int((end - start) * progress)
         if length == self.curriculum_episode_length:
             return
@@ -811,6 +856,114 @@ class PuffeRL:
         self.resample_freq_epoch = driver.resample_frequency / length
         print(f"Curriculum episode length {length}", flush=True)
 
+    def _schedule_agent_density(self, logs):
+        spec = self.full_args.get("curriculum") or {}
+        if "agents_per_map_start" not in spec:
+            return
+        if self._pending_agents_per_map is not None:
+            return
+        current = self.curriculum_agents_per_map
+        if current is None:
+            return
+        end = int(spec.get("agents_per_map_end", current))
+        step = int(spec.get("agents_per_map_step", 8))
+        if step <= 0 or int(current) >= end:
+            return
+        adv = getattr(self, "adv_abs_mean", None)
+        adv_epoch = int(getattr(self, "_adv_epoch", -1))
+        if adv is None or adv_epoch <= int(self._density_adv_epoch):
+            return
+        threshold = float(spec.get("agents_per_map_adv", 0.05))
+        if not (adv < threshold):
+            return
+        desired = min(end, int(current) + step)
+        self._density_adv_epoch = adv_epoch
+        budget = int(self.curriculum_agent_budget or 0)
+        copies = max(1, budget // desired) if budget else 0
+        self._pending_agents_per_map = desired
+        print(
+            f"Curriculum agents per map {desired} on the next rollout "
+            f"(|advantage| {adv:.4f} < {threshold}, {copies} map copies).",
+            flush=True,
+        )
+
+    def _apply_pending_agent_density(self):
+        per_map = self._pending_agents_per_map
+        if per_map is None or self.curriculum_stage < 2:
+            return
+        budget = int(self.curriculum_agent_budget)
+        copies = max(1, budget // int(per_map))
+        driver_agents = copies * int(per_map)
+        self.full_args["env"]["spawn_agents"] = int(per_map)
+        self.full_args["env"]["num_agents"] = driver_agents
+        length = self.curriculum_episode_length
+        if length:
+            self.full_args["env"]["episode_length"] = int(length)
+        self.vecenv.close()
+        new_env = load_env(self.full_args["env_name"], self.full_args)
+        if new_env.driver_env.num_agents != driver_agents:
+            got = new_env.driver_env.num_agents
+            new_env.close()
+            raise RuntimeError(f"Expected {driver_agents} cars per environment, the reload produced {got}")
+        new_env.async_reset(self.config["seed"])
+        if length and hasattr(new_env, "set_episode_length"):
+            new_env.set_episode_length(int(length))
+        self.vecenv = new_env
+        self._resize_rollout_agents(new_env)
+        self.curriculum_agents_per_map = int(per_map)
+        self._pending_agents_per_map = None
+        driver = new_env.driver_env
+        self.resample_freq_epoch = driver.resample_frequency / max(1, int(driver.episode_length))
+        print(
+            f"Curriculum agents per map {per_map}: {copies} map copies, {driver_agents} cars in each environment.",
+            flush=True,
+        )
+
+    def _resize_rollout_agents(self, vecenv):
+        n = int(vecenv.num_agents)
+        device = self.config["device"]
+        horizon = int(self.config["bptt_horizon"])
+        # Two horizons fill the buffer exactly. The next horizon is allocated
+        # on the last step and never written, so the buffer is 2n rows.
+        segments = 2 * n
+        obs = self.observations
+        atn = self.actions
+        self.segments = segments
+        self.total_agents = n
+        self.ep_lengths = torch.zeros(n, device=device, dtype=torch.int32)
+        self.ep_indices = torch.arange(n, device=device, dtype=torch.int32)
+        self.free_idx = n
+        self.agent_dead = torch.zeros(n, device=device, dtype=torch.bool)
+        self.observations = torch.zeros(
+            segments,
+            horizon,
+            *obs.shape[2:],
+            dtype=obs.dtype,
+            device=obs.device,
+            pin_memory=bool(self.config["cpu_offload"]) and device == "cuda",
+        )
+        self.actions = torch.zeros(segments, horizon, *atn.shape[2:], dtype=atn.dtype, device=device)
+        self.values = torch.zeros(segments, horizon, device=device)
+        self.logprobs = torch.zeros(segments, horizon, device=device)
+        self.rewards = torch.zeros(segments, horizon, device=device)
+        self.terminals = torch.zeros(segments, horizon, device=device)
+        self.truncations = torch.zeros(segments, horizon, device=device)
+        self.ratio = torch.ones(segments, horizon, device=device)
+        self.importance = torch.ones(segments, horizon, device=device)
+        self.masks = torch.ones(segments, horizon, device=device)
+        new_batch = segments * horizon
+        if new_batch < self.minibatch_size:
+            raise RuntimeError(f"Rollout of {new_batch} steps is smaller than the minibatch of {self.minibatch_size}")
+        self.total_minibatches = max(1, int(self.config["update_epochs"] * new_batch / self.minibatch_size))
+        if not self.config["use_rnn"]:
+            return
+        per = int(vecenv.agents_per_batch)
+        if n % per != 0:
+            raise RuntimeError(f"Agent count {n} is not divisible by the batch of {per}")
+        hidden = next(iter(self.lstm_h.values())).shape[1]
+        self.lstm_h = {i * per: torch.zeros(per, hidden, device=device) for i in range(n // per)}
+        self.lstm_c = {i * per: torch.zeros(per, hidden, device=device) for i in range(n // per)}
+
     def _record_advantage_stats(self, advantages, epoch):
         """Mean |advantage| every update. A histogram only every 50 epochs."""
         with torch.no_grad():
@@ -818,6 +971,7 @@ class PuffeRL:
             if valid.numel() == 0:
                 valid = advantages.reshape(-1)
             self.adv_abs_mean = float(valid.abs().mean())
+            self._adv_epoch = int(epoch)
             if epoch % 50 != 0 or not isinstance(self.logger, WandbLogger):
                 return
             flat = valid.detach().flatten()
@@ -881,6 +1035,8 @@ class PuffeRL:
 
         if getattr(self, "curriculum_episode_length", None):
             logs["curriculum/episode_length"] = self.curriculum_episode_length
+        if getattr(self, "curriculum_agents_per_map", None):
+            logs["curriculum/agents_per_map"] = self.curriculum_agents_per_map
 
         samples = getattr(self, "adv_hist_samples", None)
         if samples is not None and isinstance(self.logger, WandbLogger):
@@ -1346,8 +1502,42 @@ class WandbLogger:
         return f"{data_dir}/{model_file}"
 
 
+def _curriculum_stage1_enabled(spec):
+    """Waymo stage 1 is on unless [curriculum] stage1 is false."""
+    if not spec or "stage1" not in spec:
+        return True
+    value = spec.get("stage1")
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no")
+    return bool(value)
+
+
+def _prepare_curriculum_start(args):
+    """Load Carla immediately when stage 1 is turned off in the ini.
+
+    The same [stage2] override runs when a normal curriculum crosses the
+    score threshold. Episode length starts at episode_length_start and
+    then grows with training progress from step 0.
+    """
+    spec = args.get("curriculum") or {}
+    if _curriculum_stage1_enabled(spec):
+        return
+    if int(args.get("curriculum_stage", 1)) >= 2 and args.get("curriculum_base_env"):
+        return
+    stage2 = args.get("stage2") or {}
+    if not stage2:
+        raise RuntimeError("curriculum stage1 is off, and [stage2] is empty")
+    args["curriculum_base_env"] = dict(args["env"])
+    start = int(spec.get("episode_length_start", stage2.get("episode_length", 110)))
+    merged = dict(stage2)
+    merged["episode_length"] = start
+    args["env"].update(merged)
+    args["curriculum_stage"] = 2
+
+
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
+    _prepare_curriculum_start(args)
 
     # Assume TorchRun DDP is used if LOCAL_RANK is set
     if "LOCAL_RANK" in os.environ:

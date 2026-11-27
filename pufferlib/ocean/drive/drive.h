@@ -48,6 +48,7 @@
 // Order of entities in rendering (lower is rendered first)
 #define Z_ROAD_SURFACE 0.0f
 #define Z_ROAD_MARKINGS 0.05f // Lane lines, road lines, traces
+#define EGO_TRACE_CAP 32      // Samples kept for the ego trail (2 seconds at dt 0.1)
 #define Z_AGENT_DETAILS 0.2f  // Arrow, goal markers, obs overlays
 #define Z_AGENTS 2.0f         // Vehicles, cyclists, pedestrians
 
@@ -152,13 +153,11 @@
 #define GOAL_GENERATE_NEW 1
 #define GOAL_STOP 2
 
-// Forward goal sampling for spawned fleets. Matches the pufferflow lane
-// search: stitch lane ends within 1 m, stay 2 m short of the next car,
+// Forward goal sampling for spawned fleets. Stitch lane ends within 1 m
 // and pick a point in the [goal_distance_min, goal_distance_max] band.
+// Another car in the lane is not a block: this car can slow down and wait.
 #define LANE_STITCH 1.0f
 #define LANE_HEADING_DOT 0.5f
-#define LANE_CAR_RADIUS 2.5f
-#define GOAL_FOLLOW_GAP 2.0f
 #define LANE_NODE_SNAP 4.0f
 #define LANE_SUCC_MAX 8
 #define SPAWN_SPEED_MAX 22.352f
@@ -318,6 +317,7 @@ struct Entity {
     float goals_reached_this_episode;
     float goals_sampled_this_episode;
     int current_goal_reached;
+    int has_goal;
     int active_agent;
     int controller;
     int stopped;
@@ -554,13 +554,13 @@ struct Drive {
     float *lane_hx;
     float *lane_hy;
     float *lane_dist;
-    float *lane_block;
     float *lane_heap_d;
     int *lane_next;
     int *lane_poly_start;
     int *lane_heap_i;
-    int *lane_order;
     int lane_heap_cap;
+    // 1 when the segment from this lane node to lane_next crosses a road edge.
+    unsigned char *lane_cross;
 };
 
 void add_log(Drive *env) {
@@ -589,16 +589,16 @@ void add_log(Drive *env) {
             env->log.displacement_error_avg += env->logs[i].displacement_error_avg / env->logs[i].displacement_samples;
         }
 
-        float frac_goal_reached = e->goals_reached_this_episode / e->goals_sampled_this_episode;
-        float threshold = 1.0f;
-        if (e->goals_sampled_this_episode > 1) {
-            threshold = (e->goals_sampled_this_episode - 1.0f) / e->goals_sampled_this_episode;
-        }
-        if (frac_goal_reached >= threshold && !e->failure_before_goal) {
-            env->log.score += 1.0f;
-        }
-        if (!e->failure_before_goal && frac_goal_reached < 1.0f) {
-            env->log.dnf_rate += 1.0f;
+        // No goal this episode is dropout, not a miss and not a success.
+        if (e->goals_sampled_this_episode > 0.0f) {
+            float frac_goal_reached = e->goals_reached_this_episode / e->goals_sampled_this_episode;
+            float threshold = 1.0f;
+            if (e->goals_sampled_this_episode > 1)
+                threshold = (e->goals_sampled_this_episode - 1.0f) / e->goals_sampled_this_episode;
+            if (frac_goal_reached >= threshold && !e->failure_before_goal)
+                env->log.score += 1.0f;
+            if (!e->failure_before_goal && frac_goal_reached < 1.0f)
+                env->log.dnf_rate += 1.0f;
         }
         env->log.speed_at_goal += env->logs[i].speed_at_goal;
         env->log.episode_length += env->logs[i].episode_length;
@@ -760,6 +760,7 @@ Entity *load_map_binary(const char *filename, Drive *env) {
         fread(&entities[i].goal_position_y, sizeof(float), 1, file);
         fread(&entities[i].goal_position_z, sizeof(float), 1, file);
         fread(&entities[i].mark_as_expert, sizeof(int), 1, file);
+        entities[i].has_goal = 1;
     }
 
     fclose(file);
@@ -1312,8 +1313,12 @@ int collision_check(Drive *env, int agent_idx) {
         if (dist > 225.0f)
             continue;
         if (check_aabb_collision(agent, entity)) {
-            car_collided_with_index = index;
-            break;
+            // Both cars share the contact. Mark the partner here so a later
+            // removal of this car cannot hide the partner from the penalty.
+            agent->collision_state = 1;
+            entity->collision_state = 1;
+            if (car_collided_with_index == -1)
+                car_collided_with_index = index;
         }
     }
 
@@ -2150,13 +2155,15 @@ void compute_observations(Drive *env) {
         float v_dot_heading = ego_entity->vx * ego_entity->heading_x + ego_entity->vy * ego_entity->heading_y;
         float signed_speed = copysignf(speed_magnitude, v_dot_heading);
 
-        // Set goal distances
-        float goal_x = ego_entity->goal_position_x - ego_entity->x;
-        float goal_y = ego_entity->goal_position_y - ego_entity->y;
-
-        // Rotate to ego vehicle's frame
-        float rel_goal_x = goal_x * cos_heading + goal_y * sin_heading;
-        float rel_goal_y = -goal_x * sin_heading + goal_y * cos_heading;
+        // An empty goal is dropout: the relative target stays at the origin.
+        float rel_goal_x = 0.0f;
+        float rel_goal_y = 0.0f;
+        if (ego_entity->has_goal) {
+            float goal_x = ego_entity->goal_position_x - ego_entity->x;
+            float goal_y = ego_entity->goal_position_y - ego_entity->y;
+            rel_goal_x = goal_x * cos_heading + goal_y * sin_heading;
+            rel_goal_y = -goal_x * sin_heading + goal_y * cos_heading;
+        }
 
         // Conditioning observations (idx 0-3)
         obs[LAMBDA_CONDITIONING_IDX] = ego_entity->lambda;
@@ -2374,31 +2381,19 @@ void compute_observations(Drive *env) {
     }
 }
 
-static float *g_lane_dist_sort;
-
-static int cmp_lane_dist_desc(const void *a, const void *b) {
-    float da = g_lane_dist_sort[*(const int *)a];
-    float db = g_lane_dist_sort[*(const int *)b];
-    if (da < db)
-        return 1;
-    if (da > db)
-        return -1;
-    return 0;
-}
-
 static void free_lanes(Drive *env) {
+    free(env->lane_cross);
+    env->lane_cross = NULL;
     free(env->lane_x);
     env->lane_x = NULL;
     env->lane_y = NULL;
     env->lane_hx = NULL;
     env->lane_hy = NULL;
     env->lane_dist = NULL;
-    env->lane_block = NULL;
     env->lane_heap_d = NULL;
     env->lane_next = NULL;
     env->lane_poly_start = NULL;
     env->lane_heap_i = NULL;
-    env->lane_order = NULL;
     env->lane_n = 0;
     env->lane_polys = 0;
     env->lane_heap_cap = 0;
@@ -2460,6 +2455,39 @@ static void install_spawn_fleet(Drive *env) {
     env->num_tracks_to_predict = 0;
 }
 
+// True when the open segment crosses a road edge, not when it only touches
+// an endpoint. Junction centerlines often meet an edge at a tip.
+static int segment_crosses_edge(Drive *env, float ax, float ay, float bx, float by) {
+    float dx1 = bx - ax;
+    float dy1 = by - ay;
+    for (int i = 0; i < env->num_entities; i++) {
+        Entity *edge = &env->entities[i];
+        if (edge->type != ROAD_EDGE || edge->array_size < 2 || edge->traj_x == NULL)
+            continue;
+        for (int j = 0; j < edge->array_size - 1; j++) {
+            float qx = edge->traj_x[j];
+            float qy = edge->traj_y[j];
+            float sx = edge->traj_x[j + 1];
+            float sy = edge->traj_y[j + 1];
+            if (fmaxf(ax, bx) < fminf(qx, sx) || fminf(ax, bx) > fmaxf(qx, sx) || fmaxf(ay, by) < fminf(qy, sy) ||
+                fminf(ay, by) > fmaxf(qy, sy))
+                continue;
+            float dx2 = sx - qx;
+            float dy2 = sy - qy;
+            float cross = dx1 * dy2 - dy1 * dx2;
+            if (cross == 0.0f)
+                continue;
+            float dx3 = ax - qx;
+            float dy3 = ay - qy;
+            float s = (dx1 * dy3 - dy1 * dx3) / cross;
+            float t = (dx2 * dy3 - dy2 * dx3) / cross;
+            if (s > 0.02f && s < 0.98f && t > 0.02f && t < 0.98f)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static void build_lanes(Drive *env) {
     free_lanes(env);
     int n = 0;
@@ -2474,8 +2502,8 @@ static void build_lanes(Drive *env) {
     if (n < 2 || polys < 1)
         return;
     int heap_cap = n * 4;
-    size_t fcount = (size_t)n * 6 + (size_t)heap_cap;
-    size_t icount = (size_t)n * 3 + (size_t)polys + (size_t)heap_cap;
+    size_t fcount = (size_t)n * 5 + (size_t)heap_cap;
+    size_t icount = (size_t)n * 2 + (size_t)polys + (size_t)heap_cap;
     char *buf = (char *)calloc(1, fcount * sizeof(float) + icount * sizeof(int));
     if (buf == NULL)
         return;
@@ -2489,12 +2517,10 @@ static void build_lanes(Drive *env) {
     env->lane_hx = f + 2 * n;
     env->lane_hy = f + 3 * n;
     env->lane_dist = f + 4 * n;
-    env->lane_block = f + 5 * n;
-    env->lane_heap_d = f + 6 * n;
+    env->lane_heap_d = f + 5 * n;
     env->lane_next = ip;
-    env->lane_order = ip + n;
-    env->lane_heap_i = ip + 2 * n;
-    env->lane_poly_start = ip + 2 * n + heap_cap;
+    env->lane_heap_i = ip + n;
+    env->lane_poly_start = ip + n + heap_cap;
 
     int cursor = 0;
     int pi = 0;
@@ -2525,11 +2551,23 @@ static void build_lanes(Drive *env) {
             cursor++;
         }
     }
+    env->lane_cross = (unsigned char *)calloc((size_t)env->lane_n, 1);
+    if (env->lane_cross != NULL) {
+        for (int i = 0; i < env->lane_n; i++) {
+            int nxt = env->lane_next[i];
+            if (nxt < 0)
+                continue;
+            if (segment_crosses_edge(env, env->lane_x[i], env->lane_y[i], env->lane_x[nxt], env->lane_y[nxt]))
+                env->lane_cross[i] = 1;
+        }
+    }
 }
 
 static int lane_succ(Drive *env, int node, int *out) {
     int nxt = env->lane_next[node];
     if (nxt >= 0) {
+        if (env->lane_cross != NULL && env->lane_cross[node])
+            return 0;
         out[0] = nxt;
         return 1;
     }
@@ -2557,6 +2595,8 @@ static int lane_succ(Drive *env, int node, int *out) {
             if (sdot <= LANE_HEADING_DOT)
                 continue;
         }
+        if (segment_crosses_edge(env, x, y, env->lane_x[s], env->lane_y[s]))
+            continue;
         if (nout >= LANE_SUCC_MAX)
             break;
         out[nout++] = s;
@@ -2616,40 +2656,17 @@ static int lane_heap_pop(Drive *env, int *nheap, float *d, int *node) {
     return 1;
 }
 
-static int car_blocks_node(Drive *env, int node, int self_idx) {
-    float x = env->lane_x[node];
-    float y = env->lane_y[node];
-    float hx = env->lane_hx[node];
-    float hy = env->lane_hy[node];
-    float r2 = LANE_CAR_RADIUS * LANE_CAR_RADIUS;
-    for (int i = 0; i < env->active_agent_count; i++) {
-        int idx = env->active_agent_indices[i];
-        if (idx == self_idx)
-            continue;
-        Entity *o = &env->entities[idx];
-        if (o->removed || o->x == INVALID_POSITION)
-            continue;
-        float dx = o->x - x;
-        float dy = o->y - y;
-        if (dx * dx + dy * dy > r2)
-            continue;
-        if (o->heading_x * hx + o->heading_y * hy > LANE_HEADING_DOT)
-            return 1;
-    }
-    return 0;
-}
-
-// Local Dijkstra, stopped at goal_distance_max * 3. Does not walk past the
-// next aligned car. A full-map search is too slow on Town06.
+// Local Dijkstra, far enough past the distance band that a bend still has a
+// legal point. Other cars do not stop the walk. A full-map walk is too slow
+// on Town06.
 static void lane_search(Drive *env, int start, int self_idx) {
+    (void)self_idx;
     int n = env->lane_n;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++)
         env->lane_dist[i] = -1.0f;
-        env->lane_block[i] = 1.0e30f;
-    }
     if (start < 0 || start >= n)
         return;
-    float path_cap = env->goal_distance_max * 3.0f + GOAL_FOLLOW_GAP;
+    float path_cap = env->goal_distance_max * 3.0f;
     env->lane_dist[start] = 0.0f;
     int nheap = 0;
     lane_heap_push(env, &nheap, 0.0f, start);
@@ -2660,10 +2677,6 @@ static void lane_search(Drive *env, int start, int self_idx) {
             break;
         if (popped > env->lane_dist[u] + 1.0e-4f)
             continue;
-        if (u != start && car_blocks_node(env, u, self_idx)) {
-            env->lane_block[u] = env->lane_dist[u];
-            continue;
-        }
         int succ[LANE_SUCC_MAX];
         int fn = lane_succ(env, u, succ);
         for (int k = 0; k < fn; k++) {
@@ -2678,29 +2691,6 @@ static void lane_search(Drive *env, int start, int self_idx) {
             env->lane_dist[v] = nd;
             lane_heap_push(env, &nheap, nd, v);
         }
-    }
-    int reached = 0;
-    for (int i = 0; i < n; i++) {
-        if (env->lane_dist[i] >= 0.0f)
-            env->lane_order[reached++] = i;
-    }
-    g_lane_dist_sort = env->lane_dist;
-    qsort(env->lane_order, (size_t)reached, sizeof(int), cmp_lane_dist_desc);
-    for (int t = 0; t < reached; t++) {
-        int u = env->lane_order[t];
-        float block = env->lane_block[u];
-        int succ[LANE_SUCC_MAX];
-        int fn = lane_succ(env, u, succ);
-        for (int k = 0; k < fn; k++) {
-            int v = succ[k];
-            if (env->lane_dist[v] < 0.0f)
-                continue;
-            if (env->lane_dist[v] + 1.0e-3f < env->lane_dist[u])
-                continue;
-            if (env->lane_block[v] < block)
-                block = env->lane_block[v];
-        }
-        env->lane_block[u] = block;
     }
 }
 
@@ -2728,30 +2718,42 @@ static int snap_lane_node(Drive *env, Entity *e) {
 }
 
 static int pick_forward_goal(Drive *env, Entity *e, int self_idx, int count_goal) {
-    if (env->lane_n < 2)
+    if (env->lane_n < 2 || e->lane_node < 0 || e->lane_node >= env->lane_n) {
+        e->has_goal = 0;
         return 0;
+    }
     int node = e->lane_node;
-    if (node < 0 || node >= env->lane_n)
-        return 0;
     lane_search(env, node, self_idx);
-    float lo2 = env->goal_distance_min * env->goal_distance_min;
-    float hi2 = env->goal_distance_max * env->goal_distance_max;
+    float min_d = env->goal_distance_min;
+    float max_d = env->goal_distance_max;
+    if (max_d < min_d)
+        max_d = min_d;
+    float clear = env->goal_radius + 0.5f;
+    if (clear < 1.0f)
+        clear = 1.0f;
     int seen = 0;
+    int loose = 0;
     float pick_x = e->x;
     float pick_y = e->y;
+    float loose_x = e->x;
+    float loose_y = e->y;
     for (int i = 0; i < env->lane_n; i++) {
         float path = env->lane_dist[i];
         if (path <= 0.0f)
             continue;
-        float limit = env->lane_block[i] >= 1.0e29f ? 1.0e30f : env->lane_block[i] - GOAL_FOLLOW_GAP;
-        if (path > limit)
-            continue;
         float dx = env->lane_x[i] - e->x;
         float dy = env->lane_y[i] - e->y;
-        float d2 = dx * dx + dy * dy;
-        if (d2 < lo2 || d2 > hi2)
+        float dist = sqrtf(dx * dx + dy * dy);
+        // Reachable along the lane, and the car is not already on the point.
+        // A bend can put that point beside the current heading.
+        if (dist < clear)
             continue;
-        if (dx * e->heading_x + dy * e->heading_y <= 0.0f)
+        loose++;
+        if (rand() % loose == 0) {
+            loose_x = env->lane_x[i];
+            loose_y = env->lane_y[i];
+        }
+        if (dist < min_d || dist > max_d)
             continue;
         seen++;
         if (rand() % seen == 0) {
@@ -2759,10 +2761,17 @@ static int pick_forward_goal(Drive *env, Entity *e, int self_idx, int count_goal
             pick_y = env->lane_y[i];
         }
     }
-    if (seen == 0)
+    if (seen == 0 && loose == 0) {
+        e->has_goal = 0;
         return 0;
+    }
+    if (seen == 0) {
+        pick_x = loose_x;
+        pick_y = loose_y;
+    }
     e->goal_position_x = pick_x;
     e->goal_position_y = pick_y;
+    e->has_goal = 1;
     if (count_goal)
         e->goals_sampled_this_episode += 1.0f;
     return 1;
@@ -2868,18 +2877,18 @@ static void place_spawned(Drive *env) {
         Entity *e = &env->entities[idx];
         if (e->x == INVALID_POSITION)
             place_car(env, idx);
-        float dx = e->goal_position_x - e->x;
-        float dy = e->goal_position_y - e->y;
-        float ahead = dx * e->heading_x + dy * e->heading_y;
-        float dist = sqrtf(dx * dx + dy * dy);
-        if (ahead <= 0.0f || dist < env->goal_distance_min || dist > env->goal_distance_max)
-            sample_new_goal(env, idx);
+        if (e->lane_node < 0)
+            snap_lane_node(env, e);
+        // Reachable lane point, or no goal. Never a straight-line point across a curb.
+        pick_forward_goal(env, e, idx, 0);
         float speed = ((float)rand() / (float)RAND_MAX) * SPAWN_SPEED_MAX;
         e->vx = speed * e->heading_x;
         e->vy = speed * e->heading_y;
         e->vz = 0.0f;
-        e->init_goal_x = e->goal_position_x;
-        e->init_goal_y = e->goal_position_y;
+        if (e->has_goal) {
+            e->init_goal_x = e->goal_position_x;
+            e->init_goal_y = e->goal_position_y;
+        }
         e->collision_state = 0;
         e->offroad_state = 0;
     }
@@ -2888,6 +2897,15 @@ static void place_spawned(Drive *env) {
 void sample_new_goal(Drive *env, int agent_idx) {
     // Samples a new goal position based on the existing road lane points
     Entity *agent = &env->entities[agent_idx];
+    // Spawned fleets stay on the lane graph. A point that is merely in front
+    // of the heading can lie across a curb. No legal point leaves the goal empty.
+    if (env->lane_n >= 2) {
+        if (agent->lane_node < 0 || agent->lane_node >= env->lane_n)
+            snap_lane_node(env, agent);
+        if (agent->lane_node < 0 || !pick_forward_goal(env, agent, agent_idx, 1))
+            agent->has_goal = 0;
+        return;
+    }
     float best_x = agent->x;
     float best_y = agent->y;
     float best_distance_error = 1e30f;
@@ -2935,6 +2953,7 @@ void sample_new_goal(Drive *env, int agent_idx) {
 
     agent->goal_position_x = best_x;
     agent->goal_position_y = best_y;
+    agent->has_goal = 1;
     agent->goals_sampled_this_episode += 1;
 }
 
@@ -2956,13 +2975,13 @@ void c_reset(Drive *env) {
         env->entities[agent_idx].distance_m = 0.0f;
         env->entities[agent_idx].failure_steps = 0.0f;
         env->entities[agent_idx].goals_reached_this_episode = 0.0f;
-        env->entities[agent_idx].goals_sampled_this_episode = 1.0f;
+        env->entities[agent_idx].goals_sampled_this_episode = env->entities[agent_idx].has_goal ? 1.0f : 0.0f;
         env->entities[agent_idx].current_goal_reached = 0;
         env->entities[agent_idx].stopped = 0;
         env->entities[agent_idx].removed = 0;
         env->entities[agent_idx].cruise_target = shared_cruise_target(env);
 
-        if (env->goal_behavior == GOAL_GENERATE_NEW) {
+        if (env->goal_behavior == GOAL_GENERATE_NEW && env->entities[agent_idx].has_goal) {
             env->entities[agent_idx].goal_position_x = env->entities[agent_idx].init_goal_x;
             env->entities[agent_idx].goal_position_y = env->entities[agent_idx].init_goal_y;
         }
@@ -3229,18 +3248,26 @@ void c_step(Drive *env) {
         record_cruise_metrics(env, i, agent_idx, copysignf(spd, along));
     }
 
+    // Find every overlap before any car is removed. Removing the first car of
+    // a pair made the partner's check skip it, so only one car was charged.
+    for (int i = 0; i < env->active_agent_count; i++) {
+        int agent_idx = env->active_agent_indices[i];
+        env->entities[agent_idx].collision_state = 0;
+        env->entities[agent_idx].offroad_state = 0;
+        if (env->terminals[i])
+            continue;
+        if (env->entities[agent_idx].x == INVALID_POSITION)
+            continue;
+        compute_agent_metrics(env, agent_idx);
+    }
+
     // Compute rewards
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
         int agent_is_done = env->terminals[i];
 
-        env->entities[agent_idx].collision_state = 0;
-        env->entities[agent_idx].offroad_state = 0;
-
         if (agent_is_done)
             continue;
-
-        compute_agent_metrics(env, agent_idx);
 
         int collision_state = env->entities[agent_idx].collision_state;
         int offroad_state = env->entities[agent_idx].offroad_state;
@@ -3267,14 +3294,10 @@ void c_step(Drive *env) {
         if ((collision_state || offroad_state) && !agent_is_done) {
             env->entities[agent_idx].failure_before_goal = 1;
             env->entities[agent_idx].failure_steps += 1.0f;
-            // End this agent. A later cruise return must not pay for the crash.
-            if (env->terminate_on_failure) {
+            // Terminal for the goal check, but still present until every
+            // overlapping car has been charged below.
+            if (env->terminate_on_failure)
                 env->terminals[i] = 1;
-                env->entities[agent_idx].removed = 1;
-                env->entities[agent_idx].stopped = 1;
-                env->entities[agent_idx].vx = 0.0f;
-                env->entities[agent_idx].vy = 0.0f;
-            }
         } else if (!agent_is_done && env->speed_reward_weight > 0.0f && env->speed_reward_sigma > 0.0f) {
             float along = env->entities[agent_idx].vx * env->entities[agent_idx].heading_x +
                           env->entities[agent_idx].vy * env->entities[agent_idx].heading_y;
@@ -3309,7 +3332,7 @@ void c_step(Drive *env) {
 
         // Arrival is the radius. Stage 2 pays once, samples a new point, and
         // does not end the episode.
-        bool within_distance = distance_to_goal < env->goal_radius;
+        bool within_distance = env->entities[agent_idx].has_goal && distance_to_goal < env->goal_radius;
 
         if (within_distance && !env->entities[agent_idx].current_goal_reached &&
             !env->terminals[i]) {
@@ -3321,19 +3344,15 @@ void c_step(Drive *env) {
             env->logs[i].speed_at_goal = current_speed;
 
             if (env->goal_behavior == GOAL_GENERATE_NEW) {
-                int assigned = 0;
-                if (env->spawn_agents > 0) {
-                    snap_lane_node(env, &env->entities[agent_idx]);
-                    assigned = pick_forward_goal(env, &env->entities[agent_idx], agent_idx, 1);
+                sample_new_goal(env, agent_idx);
+                if (env->entities[agent_idx].has_goal) {
+                    float new_dist =
+                        relative_distance_2d(env->entities[agent_idx].x, env->entities[agent_idx].y,
+                                             env->entities[agent_idx].goal_position_x,
+                                             env->entities[agent_idx].goal_position_y);
+                    if (new_dist >= env->goal_radius)
+                        env->entities[agent_idx].current_goal_reached = 0;
                 }
-                if (!assigned)
-                    sample_new_goal(env, agent_idx);
-                float new_dist =
-                    relative_distance_2d(env->entities[agent_idx].x, env->entities[agent_idx].y,
-                                         env->entities[agent_idx].goal_position_x,
-                                         env->entities[agent_idx].goal_position_y);
-                if (new_dist >= env->goal_radius)
-                    env->entities[agent_idx].current_goal_reached = 0;
             }
         }
 
@@ -3347,6 +3366,22 @@ void c_step(Drive *env) {
                 env->logs[i].displacement_error_avg += disp_err;
                 env->logs[i].displacement_samples += 1.0f;
             }
+        }
+    }
+
+    // Penalties are done. Remove every car that overlapped another car or a
+    // road edge, including both sides of a pair.
+    if (env->terminate_on_failure) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            int agent_idx = env->active_agent_indices[i];
+            Entity *agent = &env->entities[agent_idx];
+            if (!agent->collision_state && !agent->offroad_state)
+                continue;
+            env->terminals[i] = 1;
+            agent->removed = 1;
+            agent->stopped = 1;
+            agent->vx = 0.0f;
+            agent->vy = 0.0f;
         }
     }
 
@@ -3632,6 +3667,13 @@ struct Client {
     int render_mode;
     int follow_ready;
     int follow_agent;
+    // Last 2 seconds of the followed car, sampled once per sim step.
+    float ego_trace_x[EGO_TRACE_CAP];
+    float ego_trace_y[EGO_TRACE_CAP];
+    int ego_trace_count;
+    int ego_trace_head;
+    int ego_trace_agent;
+    int ego_trace_step;
     int egl_mode;
     Mesh road_tri_mesh;
     Material road_material;
@@ -3709,6 +3751,8 @@ Client *make_client(Drive *env) {
 
     Client *client = (Client *)calloc(1, sizeof(Client));
     client->render_mode = env->render_mode;
+    client->ego_trace_agent = -1;
+    client->ego_trace_step = -1;
 
     if (env->render_mode == RENDER_WINDOW) {
         client->width = 1280;
@@ -4366,6 +4410,93 @@ void draw_inferred_trajectory(Drive *env, int agent_array_idx) {
     }
 }
 
+static int render_ego_index(Drive *env, Client *client) {
+    if (client->follow_ready && client->follow_agent >= 0 && client->follow_agent < env->num_entities)
+        return client->follow_agent;
+    // Interactive window: the car the keyboard controls. Headless follow
+    // already selected follow_agent. Whole-map replay has no single ego.
+    if (env->render_mode != RENDER_WINDOW || env->active_agent_count <= 0)
+        return -1;
+    int slot = env->human_agent_idx;
+    if (slot < 0 || slot >= env->active_agent_count)
+        slot = 0;
+    return env->active_agent_indices[slot];
+}
+
+static void record_ego_trace(Drive *env, Client *client) {
+    int agent = render_ego_index(env, client);
+    if (agent < 0) {
+        client->ego_trace_count = 0;
+        client->ego_trace_agent = -1;
+        return;
+    }
+    Entity *e = &env->entities[agent];
+    // The crash step removes the car before the next frame. Keep its trail
+    // for that frame so the red car is still the one that was followed.
+    int infraction = e->collision_state > 0 || e->offroad_state > 0;
+    if ((e->removed && !infraction) || e->x == INVALID_POSITION) {
+        client->ego_trace_count = 0;
+        client->ego_trace_agent = -1;
+        client->ego_trace_step = -1;
+        return;
+    }
+    if (client->ego_trace_agent != agent || env->timestep < client->ego_trace_step) {
+        client->ego_trace_count = 0;
+        client->ego_trace_head = 0;
+        client->ego_trace_agent = agent;
+        client->ego_trace_step = -1;
+    }
+    if (env->timestep == client->ego_trace_step)
+        return;
+    client->ego_trace_x[client->ego_trace_head] = e->x;
+    client->ego_trace_y[client->ego_trace_head] = e->y;
+    client->ego_trace_head = (client->ego_trace_head + 1) % EGO_TRACE_CAP;
+    if (client->ego_trace_count < EGO_TRACE_CAP)
+        client->ego_trace_count++;
+    client->ego_trace_step = env->timestep;
+}
+
+static void draw_ego_trace(Drive *env, Client *client) {
+    float dt = env->dt > 0.0f ? env->dt : 0.1f;
+    int steps = (int)(2.0f / dt + 0.5f);
+    if (steps < 2)
+        steps = 2;
+    if (steps > EGO_TRACE_CAP)
+        steps = EGO_TRACE_CAP;
+    int n = client->ego_trace_count;
+    if (n > steps)
+        n = steps;
+    if (n < 2)
+        return;
+    int start = (client->ego_trace_head - n + EGO_TRACE_CAP) % EGO_TRACE_CAP;
+    const float half_w = 0.30f;
+    const float z = Z_ROAD_MARKINGS + 0.02f;
+    for (int i = 0; i < n - 1; i++) {
+        int a = (start + i) % EGO_TRACE_CAP;
+        int b = (start + i + 1) % EGO_TRACE_CAP;
+        float x0 = client->ego_trace_x[a];
+        float y0 = client->ego_trace_y[a];
+        float x1 = client->ego_trace_x[b];
+        float y1 = client->ego_trace_y[b];
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len < 0.02f)
+            continue;
+        float nx = -dy / len * half_w;
+        float ny = dx / len * half_w;
+        Vector3 p0 = {x0 + nx, y0 + ny, z};
+        Vector3 p1 = {x0 - nx, y0 - ny, z};
+        Vector3 p2 = {x1 + nx, y1 + ny, z};
+        Vector3 p3 = {x1 - nx, y1 - ny, z};
+        Color c = Fade(LIGHTBLUE, 0.25f + 0.65f * ((float)i / (float)(n - 1)));
+        DrawTriangle3D(p0, p2, p1, c);
+        DrawTriangle3D(p1, p2, p3, c);
+        DrawTriangle3D(p1, p2, p0, c);
+        DrawTriangle3D(p3, p2, p1, c);
+    }
+}
+
 void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, int show_grid) {
 
     int has_inferred = 0;
@@ -4411,6 +4542,9 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
         draw_road_cached(client);
     }
 
+    record_ego_trace(env, client);
+    draw_ego_trace(env, client);
+
     // Draw entities
     for (int i = 0; i < env->num_entities; i++) {
         // Draw objects
@@ -4420,13 +4554,15 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
             bool is_active_agent = false;
             bool is_static_agent = false;
             int agent_index = -1;
+            int infraction = env->entities[i].collision_state > 0 || env->entities[i].offroad_state > 0;
             for (int j = 0; j < env->active_agent_count; j++) {
                 if (env->active_agent_indices[j] == i) {
                     agent_index = j;
-                    if (!env->entities[agent_index].removed) {
+                    // Removed cars are normally hidden. A collision or off-road
+                    // car stays for this frame and is drawn red below.
+                    if (!env->entities[i].removed || infraction)
                         is_active_agent = true;
-                        break;
-                    }
+                    break;
                 }
             }
 
@@ -4448,7 +4584,7 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
                 continue;
             }
 
-            if (env->entities[i].removed) {
+            if (env->entities[i].removed && !infraction) {
                 continue;
             }
 
@@ -4510,13 +4646,13 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
                         agent_color = LIGHT_ORANGE;
                     else if (env->entities[i].type == CYCLIST)
                         agent_color = LIGHT_PURPLE;
+                    else if (client->follow_ready && i == client->follow_agent)
+                        agent_color = LIGHTBLUE;
                     else
                         agent_color = BLUE;
                 }
-                if (is_active_agent && env->entities[i].collision_state > 0)
+                if (is_active_agent && infraction)
                     agent_color = RED;
-                if (is_active_agent && env->entities[i].offroad_state > 0)
-                    agent_color = LIGHTYELLOW;
 
                 // Filled cube + wireframe outline at the same color
                 rlPushMatrix();
@@ -4573,9 +4709,6 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
                     car_model = client->cars[0];
                 } else if (is_active_agent) {
                     car_model = client->cars[(i % 5) + 1];
-                    if (env->entities[i].collision_state > 0) {
-                        car_model = client->cars[0];
-                    }
                 }
                 // Draw obs for selected agent index
                 if (agent_index == env->human_agent_idx &&
@@ -4599,7 +4732,8 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
                     scale = (Vector3){2, 2, 2};
                     car_model = client->pedestrian;
                 }
-                DrawModelEx(car_model, (Vector3){0, 0, 0}, (Vector3){1, 0, 0}, 90.0f, scale, WHITE);
+                Color model_tint = (is_active_agent && infraction) ? RED : WHITE;
+                DrawModelEx(car_model, (Vector3){0, 0, 0}, (Vector3){1, 0, 0}, 90.0f, scale, model_tint);
                 {
                     float half_len = env->entities[i].length * 0.5f;
                     float half_width = env->entities[i].width * 0.5f;
@@ -4620,11 +4754,8 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
                         else
                             wire_color = BLUE; // Policy-controlled
                     }
-                    if (is_active_agent && env->entities[i].collision_state > 0)
+                    if (is_active_agent && infraction)
                         wire_color = RED;
-
-                    if (is_active_agent && env->entities[i].collision_state > 0)
-                        wire_color = LIGHTYELLOW;
 
                     rlSetLineWidth(2.0f);
                     for (int j = 0; j < 4; j++) {
@@ -4654,13 +4785,16 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
             if (!is_active_agent || env->entities[i].valid == 0) {
                 continue;
             }
+            if (!env->entities[i].has_goal)
+                continue;
             if (!IsKeyDown(KEY_LEFT_CONTROL) && obs_only == 0 && env->control_mode != CONTROL_REPLAY_LOGS &&
                 env->control_mode != CONTROL_INFERRED_EXPERT_ACTIONS) {
-                // Match clean-eval: goal markers are bright lime, with a faint
-                // radius circle on the road surface.
+                // Goal dots sit under the agent boxes. The radius circle stays
+                // on the road surface.
                 Color goal_color = LIME;
-                DrawSphere((Vector3){env->entities[i].goal_position_x, env->entities[i].goal_position_y, Z_AGENTS},
-                           1.5f, goal_color);
+                DrawSphere(
+                    (Vector3){env->entities[i].goal_position_x, env->entities[i].goal_position_y, Z_AGENT_DETAILS},
+                    1.0f, goal_color);
                 DrawCircle3D(
                     (Vector3){env->entities[i].goal_position_x, env->entities[i].goal_position_y, Z_ROAD_MARKINGS},
                     env->goal_radius, (Vector3){0, 0, 1}, 90.0f, Fade(goal_color, 0.3f));
@@ -4987,7 +5121,10 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
                 if (client->follow_ready) {
                     for (int i = 0; i < env->active_agent_count; i++) {
                         int idx = env->active_agent_indices[i];
-                        if (idx == client->follow_agent && !env->entities[idx].removed &&
+                        int still_there = !env->entities[idx].removed ||
+                                          env->entities[idx].collision_state > 0 ||
+                                          env->entities[idx].offroad_state > 0;
+                        if (idx == client->follow_agent && still_there &&
                             env->entities[idx].x != INVALID_POSITION) {
                             current_ok = 1;
                             break;
@@ -5078,7 +5215,7 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
             draw_scene(env, client, 1, 0, 0, 0);
 
             // Draw timestep
-            DrawText(TextFormat("t=%d", env->timestep), 10, 10, 26, PUFF_WHITE);
+            DrawText(TextFormat("t=%d", env->timestep), 10, 10, 64, PUFF_WHITE);
 
         } else if (view_mode == VIEW_MODE_BEV_AGENT_OBS) {
             // Orthographic bird's-eye view centered on the selected agent,

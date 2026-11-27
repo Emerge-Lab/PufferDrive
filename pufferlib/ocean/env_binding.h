@@ -653,7 +653,10 @@ static PyObject *vec_log(PyObject *self, PyObject *args) {
     }
 
     // Compute completion_rate from aggregated counts
-    aggregate.completion_rate = aggregate.goals_reached_this_episode / aggregate.goals_sampled_this_episode;
+    if (aggregate.goals_sampled_this_episode > 0.0f)
+        aggregate.completion_rate = aggregate.goals_reached_this_episode / aggregate.goals_sampled_this_episode;
+    else
+        aggregate.completion_rate = 0.0f;
 
     // User populates dict
     my_log(dict, &aggregate);
