@@ -26,7 +26,7 @@ namespace {
 
 constexpr int kEnc = 64;
 constexpr int kHidden = 256;
-constexpr int kEgoDim = 12;
+constexpr int kEgoDim = 14;
 constexpr int kPartners = 31;
 constexpr int kPartnerF = 7;
 constexpr int kCornerViews = 4;
@@ -53,7 +53,9 @@ constexpr int kW2Stride = 65;
 constexpr int kBatch = 4;
 constexpr int kXStride = 16;
 constexpr int OFF_W1 = 0;
-constexpr int OFF_B1 = OFF_W1 + kRoadIn * kEnc;
+// Ego is wider than the road one-hot input. The first-layer slot has to fit both.
+constexpr int kW1In = kEgoDim > kRoadIn ? kEgoDim : kRoadIn;
+constexpr int OFF_B1 = OFF_W1 + kW1In * kEnc;
 constexpr int OFF_G = OFF_B1 + kEnc;
 constexpr int OFF_BE = OFF_G + kEnc;
 constexpr int OFF_W2 = OFF_BE + kEnc;

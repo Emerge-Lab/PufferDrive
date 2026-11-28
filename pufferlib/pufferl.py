@@ -1522,12 +1522,15 @@ def _prepare_curriculum_start(args):
     spec = args.get("curriculum") or {}
     if _curriculum_stage1_enabled(spec):
         return
-    if int(args.get("curriculum_stage", 1)) >= 2 and args.get("curriculum_base_env"):
-        return
     stage2 = args.get("stage2") or {}
     if not stage2:
         raise RuntimeError("curriculum stage1 is off, and [stage2] is empty")
-    args["curriculum_base_env"] = dict(args["env"])
+    # Density growth writes spawn counts back into env. A later sweep trial
+    # has to start from the original Carla setup, not the previous trial's end.
+    if "curriculum_base_env" not in args:
+        args["curriculum_base_env"] = dict(args["env"])
+    else:
+        args["env"] = dict(args["curriculum_base_env"])
     start = int(spec.get("episode_length_start", stage2.get("episode_length", 110)))
     merged = dict(stage2)
     merged["episode_length"] = start

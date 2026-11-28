@@ -335,12 +335,24 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
         env->goal_distance_max = (float)unpack(kwargs, "goal_distance_max");
     }
     env->target_speed = 0.0f;
+    env->target_speed_min = 0.0f;
+    env->target_speed_max = 0.0f;
+    env->randomize_target_speed = 0;
     env->speed_reward_weight = 0.0f;
     env->speed_reward_sigma = 2.5f;
     env->accel_penalty = 0.0f;
     env->terminate_on_failure = 0;
     if (kwargs && PyDict_GetItemString(kwargs, "target_speed")) {
         env->target_speed = (float)unpack(kwargs, "target_speed");
+    }
+    if (kwargs && PyDict_GetItemString(kwargs, "target_speed_min")) {
+        env->target_speed_min = (float)unpack(kwargs, "target_speed_min");
+    }
+    if (kwargs && PyDict_GetItemString(kwargs, "target_speed_max")) {
+        env->target_speed_max = (float)unpack(kwargs, "target_speed_max");
+    }
+    if (kwargs && PyDict_GetItemString(kwargs, "randomize_target_speed")) {
+        env->randomize_target_speed = (int)unpack(kwargs, "randomize_target_speed");
     }
     if (kwargs && PyDict_GetItemString(kwargs, "speed_reward_weight")) {
         env->speed_reward_weight = (float)unpack(kwargs, "speed_reward_weight");

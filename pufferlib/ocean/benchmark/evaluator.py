@@ -870,6 +870,8 @@ class Evaluator:
         eval_config["env"]["lambda_value"] = configs["env"]["lambda_value"]
         eval_config["env"]["obs_partner_noise_speed"] = 0.0
         eval_config["env"]["obs_partner_noise_pos"] = 0.0
+        # Hold every car at target_speed. Training samples the ini range.
+        eval_config["env"]["randomize_target_speed"] = False
         # Stage 1 stays on logged Waymo agents. The live env dict is mutated
         # at the switch, so restore the stage-1 goal task until then.
         if int(self.configs.get("curriculum_stage", 1)) >= 2:
@@ -935,6 +937,7 @@ class Evaluator:
         env["async_resets"] = False
         env["obs_partner_noise_speed"] = 0.0
         env["obs_partner_noise_pos"] = 0.0
+        env["randomize_target_speed"] = False
         backend = spec.get("backend", "PufferEnv")
         eval_config["vec"] = dict(backend=backend, num_envs=1)
         return eval_config

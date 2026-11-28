@@ -88,6 +88,9 @@ class Drive(pufferlib.PufferEnv):
         goal_distance_min=5.0,
         goal_distance_max=50.0,
         target_speed=0.0,
+        target_speed_min=0.0,
+        target_speed_max=0.0,
+        randomize_target_speed=False,
         speed_reward_weight=0.0,
         speed_reward_sigma=2.5,
         accel_penalty=0.0,
@@ -128,6 +131,9 @@ class Drive(pufferlib.PufferEnv):
         self.goal_distance_min = float(goal_distance_min)
         self.goal_distance_max = float(goal_distance_max)
         self.target_speed = float(target_speed)
+        self.target_speed_min = float(target_speed_min)
+        self.target_speed_max = float(target_speed_max)
+        self.randomize_target_speed = bool(randomize_target_speed)
         self.speed_reward_weight = float(speed_reward_weight)
         self.speed_reward_sigma = float(speed_reward_sigma)
         self.accel_penalty = float(accel_penalty)
@@ -315,6 +321,9 @@ class Drive(pufferlib.PufferEnv):
                 goal_distance_min=self.goal_distance_min,
                 goal_distance_max=self.goal_distance_max,
                 target_speed=self.target_speed,
+                target_speed_min=self.target_speed_min,
+                target_speed_max=self.target_speed_max,
+                randomize_target_speed=int(self.randomize_target_speed),
                 speed_reward_weight=self.speed_reward_weight,
                 speed_reward_sigma=self.speed_reward_sigma,
                 accel_penalty=self.accel_penalty,
@@ -420,6 +429,9 @@ class Drive(pufferlib.PufferEnv):
                 goal_distance_min=self.goal_distance_min,
                 goal_distance_max=self.goal_distance_max,
                 target_speed=self.target_speed,
+                target_speed_min=self.target_speed_min,
+                target_speed_max=self.target_speed_max,
+                randomize_target_speed=int(self.randomize_target_speed),
                 speed_reward_weight=self.speed_reward_weight,
                 speed_reward_sigma=self.speed_reward_sigma,
                 accel_penalty=self.accel_penalty,

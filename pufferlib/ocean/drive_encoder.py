@@ -33,7 +33,7 @@ def supports_cuda_encoder(module, observations):
         return False
     if not observations.is_cuda or observations.dtype != torch.float32 or observations.dim() != 2:
         return False
-    if module.ego_encoder[0].out_features != 64 or module.hidden_size != 256 or module.ego_dim != 12:
+    if module.ego_encoder[0].out_features != 64 or module.hidden_size != 256 or module.ego_dim != 14:
         return False
     if module.max_partner_objects != 31 or module.partner_features != 7:
         return False

@@ -10,7 +10,7 @@ from pufferlib.ocean.torch import Drive
 
 
 def _env():
-    ego, partners, roads, partner_f, road_f = 12, 31, 128, 7, 7
+    ego, partners, roads, partner_f, road_f = 14, 31, 128, 7, 7
     corners, corner_n = 4, 16
     obs = ego + partners * partner_f + corners * corner_n * partner_f + roads * road_f
 
@@ -28,7 +28,7 @@ def _env():
     return Env()
 
 
-def _obs(batch, ego=12, partners=31, roads=128, corners=4, corner_n=16, seed=0):
+def _obs(batch, ego=14, partners=31, roads=128, corners=4, corner_n=16, seed=0):
     g = torch.Generator(device="cpu")
     g.manual_seed(seed)
     width = ego + partners * 7 + corners * corner_n * 7 + roads * 7

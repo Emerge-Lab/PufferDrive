@@ -126,7 +126,7 @@
     ((ego_dim) + PARTNER_FEATURES * (MAX_AGENTS - 1) + DRIVE_CORNER_OBS +                                              \
      ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS)
 
-#define EGO_FEATURES 12
+#define EGO_FEATURES 14
 
 #define LAMBDA_CONDITIONING_IDX 0
 #define REWARD_COLLISION_IDX 1
@@ -339,7 +339,8 @@ struct Entity {
     int lane_node;
     float distance_m;
     float failure_steps;
-    // Private cruise setpoint in m/s. Not copied into partner observations.
+    // Private cruise setpoint in m/s. The reward uses this raw value.
+    // Only this car's ego observation sees it, normalized by MAX_SPEED.
     float cruise_target;
 };
 
@@ -542,7 +543,12 @@ struct Drive {
     float goal_distance_min;
     float goal_distance_max;
     // Stage 2 cruise task. Weight 0 leaves the goal reward unchanged.
+    // target_speed is the fixed test speed. Training samples each car
+    // independently from [target_speed_min, target_speed_max] at reset.
     float target_speed;
+    float target_speed_min;
+    float target_speed_max;
+    int randomize_target_speed;
     float speed_reward_weight;
     float speed_reward_sigma;
     float accel_penalty;
@@ -2181,6 +2187,10 @@ void compute_observations(Drive *env) {
 
         obs[10] = 0.0f; // Can be deleted later
         obs[11] = ego_entity->type / 3.0f;
+        // Private cruise target. Partners do not receive these two values.
+        // Normalized by MAX_SPEED. The speed reward still uses raw m/s.
+        obs[12] = ego_entity->cruise_target / MAX_SPEED;
+        obs[13] = (ego_entity->cruise_target - signed_speed) / MAX_SPEED;
         // Relative Pos of other cars. Waymo keeps logged order and the
         // 32-slot cap. A larger spawned fleet keeps the nearest 31 so the
         // observation width does not change between curriculum stages.
@@ -2957,9 +2967,22 @@ void sample_new_goal(Drive *env, int agent_idx) {
     agent->goals_sampled_this_episode += 1;
 }
 
-// One cruise setpoint, in m/s, shared by every agent.
-static float shared_cruise_target(Drive *env) {
-    return env->target_speed;
+// Per-agent cruise setpoint in m/s. Evaluation pins every car to target_speed.
+// Training draws an independent uniform sample at reset.
+static float sample_cruise_target(Drive *env) {
+    if (!env->randomize_target_speed)
+        return env->target_speed;
+    float lo = env->target_speed_min;
+    float hi = env->target_speed_max;
+    if (hi < lo) {
+        float swap = lo;
+        lo = hi;
+        hi = swap;
+    }
+    if (hi <= lo)
+        return env->target_speed;
+    float u = (float)rand() / (float)RAND_MAX;
+    return lo + u * (hi - lo);
 }
 
 void c_reset(Drive *env) {
@@ -2979,7 +3002,7 @@ void c_reset(Drive *env) {
         env->entities[agent_idx].current_goal_reached = 0;
         env->entities[agent_idx].stopped = 0;
         env->entities[agent_idx].removed = 0;
-        env->entities[agent_idx].cruise_target = shared_cruise_target(env);
+        env->entities[agent_idx].cruise_target = sample_cruise_target(env);
 
         if (env->goal_behavior == GOAL_GENERATE_NEW && env->entities[agent_idx].has_goal) {
             env->entities[agent_idx].goal_position_x = env->entities[agent_idx].init_goal_x;
@@ -4423,6 +4446,12 @@ static int render_ego_index(Drive *env, Client *client) {
     return env->active_agent_indices[slot];
 }
 
+static float entity_signed_speed(const Entity *e) {
+    float speed = sqrtf(e->vx * e->vx + e->vy * e->vy);
+    float along = e->vx * e->heading_x + e->vy * e->heading_y;
+    return copysignf(speed, along);
+}
+
 static void record_ego_trace(Drive *env, Client *client) {
     int agent = render_ego_index(env, client);
     if (agent < 0) {
@@ -5214,8 +5243,13 @@ void c_render(Drive *env, int view_mode, int draw_traces) {
 
             draw_scene(env, client, 1, 0, 0, 0);
 
-            // Draw timestep
+            // Draw timestep, then the followed car's speed and its cruise target.
             DrawText(TextFormat("t=%d", env->timestep), 10, 10, 64, PUFF_WHITE);
+            if (track >= 0 && env->entities[track].x != INVALID_POSITION) {
+                Entity *ego = &env->entities[track];
+                DrawText(TextFormat("v %.1f m/s", entity_signed_speed(ego)), 10, 80, 48, LIGHTBLUE);
+                DrawText(TextFormat("target %.1f m/s", ego->cruise_target), 10, 136, 48, LIGHTGREEN);
+            }
 
         } else if (view_mode == VIEW_MODE_BEV_AGENT_OBS) {
             // Orthographic bird's-eye view centered on the selected agent,
