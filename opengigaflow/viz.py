@@ -249,6 +249,7 @@ def encode_interactive_replay(scenario, replay):
         "expert_indices": expert_indices,
         "total_agents": int(scenario.get("num_total_agents", replay["agent_f32"].shape[1])),
         "frames": frame_count,
+        "dt_seconds": float(env_cfg["dt"]),
         "agent_cap": int(replay["agent_f32"].shape[1]),
         "agent_goal_radius_field": int(binding.AGENT_F32_GOAL_RADIUS_IDX),
         "default_goal_radius_meters": float(env_cfg["goal_radius"]),
@@ -1159,7 +1160,7 @@ self.onmessage = async event => {
             if(!play) return;
             const dt = Math.min((ts-lastTick)/1000, 0.25);
             lastTick = ts;
-            step += dt * speed * 10;
+            step += dt * speed / (H.dt_seconds || 0.1);
             while(step > frameMax()) step -= frameMax() + 1;
             draw();
             requestAnimationFrame(loop);

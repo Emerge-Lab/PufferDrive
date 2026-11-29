@@ -209,6 +209,13 @@ struct Drive {
     int non_vehicle_controller;
     float pdm_horizon_seconds;
     int replay_expert_agents;
+    int replay_late_spawn;
+    float replay_end_goal_spacing_m; // >0: replay route goals sit this far apart back from the route end
+    int replay_sdc_skips_spawn_check;
+    int replay_trigger_agent_idx;    // replayed agent hidden until the SDC is close, -1 if none
+    float replay_trigger_distance_m; // SDC center to the triggered agent's first logged position
+    int replay_trigger_log_step;     // first valid log step of the triggered agent
+    int replay_trigger_fired_step;   // timestep the trigger fired, -1 until then
     int simulation_mode;
     int termination_mode;
     float inactive_agent_threshold;
@@ -523,9 +530,9 @@ static inline float compute_log_yaw_rate(Agent *agent, int timestep, float dt) {
     return 0.0f;
 }
 
-static void init_dynamics_state_from_log(Drive *env, Agent *agent) {
+static void init_dynamics_state_from_log(Drive *env, Agent *agent, int log_step) {
     // a mid-motion spawn starts from the logged accel and steering; log frames are log_dt apart, not dt
-    int step = env->init_step;
+    int step = log_step;
     if (step >= agent->trajectory_size) {
         step = agent->trajectory_size - 1;
     }
@@ -1070,6 +1077,48 @@ static void generate_new_goals_from_log(Drive *env, Agent *agent) {
     set_current_goal(agent, 0);
 }
 
+static bool commit_route_end_goals(Drive *env, Agent *agent) {
+    // num_goals goals replay_end_goal_spacing_m apart on the last route lane, the last one at the route end
+    int last_route_idx = agent->route_length - 1;
+    RoadMapElement *last_lane = &env->road_elements[agent->route[last_route_idx]];
+    float span_meters = (float) (env->num_goals - 1) * env->replay_end_goal_spacing_m;
+    float goal_x[MAX_GOALS], goal_y[MAX_GOALS], goal_z[MAX_GOALS];
+    int goal_lane[MAX_GOALS];
+    for (int goal_idx = 0; goal_idx < env->num_goals; goal_idx++) {
+        float back_meters = (float) (env->num_goals - 1 - goal_idx) * env->replay_end_goal_spacing_m;
+        int cursor_idx;
+        float s_on_lane, heading;
+        bool placed = span_meters <= last_lane->length
+            && route_point_at_distance(
+                env,
+                agent->route,
+                agent->route_length,
+                last_route_idx,
+                last_lane->length - back_meters,
+                0.0f,
+                &goal_x[goal_idx],
+                &goal_y[goal_idx],
+                &goal_z[goal_idx],
+                &goal_lane[goal_idx],
+                &cursor_idx,
+                &s_on_lane,
+                &heading);
+        if (!placed) {
+            printf(
+                "[GIGAFLOW ERROR] -> Last route lane of agent %d (%.1f m) cannot hold end goals spanning %.1f m. Removing from "
+                "simulation.\n",
+                agent->id,
+                last_lane->length,
+                span_meters);
+            invalidate_agent(agent);
+            agent->removed = 1;
+            return false;
+        }
+    }
+    commit_goals(env, agent, goal_x, goal_y, goal_z, goal_lane, env->num_goals, 0);
+    return true;
+}
+
 static bool generate_new_goals_from_route(Drive *env, Agent *agent) {
     // goals by arc length along the route; gigaflow walks a fresh route when it runs out, replay pins its end
     if (agent->route == NULL || agent->route_length <= 0) {
@@ -1113,6 +1162,9 @@ static bool generate_new_goals_from_route(Drive *env, Agent *agent) {
         invalidate_agent(agent);
         agent->removed = 1;
         return false;
+    }
+    if (env->simulation_mode == SIMULATION_MODE_REPLAY && env->replay_end_goal_spacing_m > 0.0f) {
+        return commit_route_end_goals(env, agent);
     }
 
     float goal_spacings_meters[MAX_GOALS];
@@ -3049,6 +3101,137 @@ static bool replay_spawn_fit_for_control(
     return !log_pose_overlaps_created_agent(env, &inflated, agent, created_agent_indices, created_agent_count);
 }
 
+static inline bool agent_spawns_late(const Drive *env, const Agent *agent) {
+    return env->replay_late_spawn && agent->log_spawn_step >= 0;
+}
+
+static int first_late_log_step(const Drive *env, const Agent *agent) {
+    if (env->init_step >= agent->trajectory_size || agent->log_valid[env->init_step] == 1) {
+        return -1;
+    }
+    for (int step = env->init_step + 1; step < agent->trajectory_size; step++) {
+        if (agent->log_valid[step] == 1) {
+            return step;
+        }
+    }
+    return -1;
+}
+
+static void hold_for_late_spawn(Agent *agent) {
+    invalidate_agent(agent);
+    agent->removed = 1;
+    agent->spawn_pending = 1;
+}
+
+// the logged spawn box must be clear of every placed agent, plus LATE_SPAWN_HEADWAY_S of road ahead
+static bool late_spawn_pose_clear(Drive *env, Agent *agent) {
+    int step = agent->log_spawn_step;
+    Agent probe = *agent;
+    load_pose_from_log(&probe, step);
+    float log_speed_mps = sqrtf(
+        agent->log_velocity_x[step] * agent->log_velocity_x[step]
+        + agent->log_velocity_y[step] * agent->log_velocity_y[step]);
+    float front_clearance_m = REPLAY_SPAWN_LONGITUDINAL_CLEARANCE_M + LATE_SPAWN_HEADWAY_S * log_speed_mps;
+    float rear_clearance_m = REPLAY_SPAWN_LONGITUDINAL_CLEARANCE_M;
+    float center_shift_m = 0.5f * (front_clearance_m - rear_clearance_m);
+    probe.sim_length += front_clearance_m + rear_clearance_m;
+    probe.sim_x += center_shift_m * probe.cos_heading;
+    probe.sim_y += center_shift_m * probe.sin_heading;
+    update_agent_radius(&probe);
+    return !log_pose_overlaps_created_agent(env, &probe, agent, env->active_agent_indices, env->active_agent_count)
+        && !log_pose_overlaps_created_agent(env, &probe, agent, env->static_agent_indices, env->static_agent_count);
+}
+
+static void spawn_late_agent(Drive *env, Agent *agent) {
+    int step = agent->log_spawn_step;
+    reset_agent_state(agent);
+    agent->spawn_pending = 0;
+    load_pose_from_log(agent, step);
+    agent->sim_vx = agent->log_velocity_x[step];
+    agent->sim_vy = agent->log_velocity_y[step];
+    update_agent_speed(agent);
+    init_dynamics_state_from_log(env, agent, step);
+    if (env->goal_source == GOAL_SOURCE_GT || env->goal_source == GOAL_SOURCE_GT_MAP) {
+        generate_new_goals_from_log(env, agent);
+    } else {
+        generate_new_goals_from_route(env, agent);
+    }
+}
+
+static void spawn_due_late_agents(Drive *env) {
+    for (int i = 0; i < env->active_agent_count; i++) {
+        Agent *agent = &env->agents[env->active_agent_indices[i]];
+        if (!agent->spawn_pending || env->timestep < agent->log_spawn_step) {
+            continue;
+        }
+        if (late_spawn_pose_clear(env, agent)) {
+            spawn_late_agent(env, agent);
+        }
+    }
+}
+
+static int first_valid_log_step(const Agent *agent) {
+    for (int step = 0; step < agent->trajectory_size; step++) {
+        if (agent->log_valid[step] == 1) {
+            return step;
+        }
+    }
+    return -1;
+}
+
+// the triggered agent replays from its first logged pose once the SDC is close, not on the log clock
+static int expert_log_step(const Drive *env, int agent_idx) {
+    if (agent_idx != env->replay_trigger_agent_idx) {
+        return env->timestep;
+    }
+    if (env->replay_trigger_fired_step < 0) {
+        return -1;
+    }
+    return env->replay_trigger_log_step + env->timestep - env->replay_trigger_fired_step;
+}
+
+static void fire_replay_trigger(Drive *env) {
+    if (env->replay_trigger_agent_idx < 0 || env->replay_trigger_fired_step >= 0) {
+        return;
+    }
+    Agent *sdc = &env->agents[EGO_IDX];
+    if (sdc->sim_valid != 1 || sdc->removed) {
+        return;
+    }
+    Agent *triggered = &env->agents[env->replay_trigger_agent_idx];
+    float dx = sdc->sim_x - triggered->log_trajectory_x[env->replay_trigger_log_step];
+    float dy = sdc->sim_y - triggered->log_trajectory_y[env->replay_trigger_log_step];
+    if (dx * dx + dy * dy <= env->replay_trigger_distance_m * env->replay_trigger_distance_m) {
+        env->replay_trigger_fired_step = env->timestep;
+    }
+}
+
+static int init_replay_trigger(Drive *env) {
+    env->replay_trigger_fired_step = -1;
+    if (env->replay_trigger_agent_idx < 0) {
+        return 0;
+    }
+    if (env->replay_trigger_agent_idx == EGO_IDX || env->replay_trigger_agent_idx >= env->num_total_agents) {
+        fprintf(
+            stderr,
+            "[ERROR] -> replay_trigger_agent_idx %d is not a non-SDC agent of map %s\n",
+            env->replay_trigger_agent_idx,
+            env->map_name);
+        return -1;
+    }
+    Agent *triggered = &env->agents[env->replay_trigger_agent_idx];
+    env->replay_trigger_log_step = first_valid_log_step(triggered);
+    if (env->replay_trigger_log_step < 0 || triggered->controller != CONTROLLER_REPLAY) {
+        fprintf(
+            stderr,
+            "[ERROR] -> replay trigger agent %d of map %s needs a logged trajectory and the replay controller\n",
+            env->replay_trigger_agent_idx,
+            env->map_name);
+        return -1;
+    }
+    return 0;
+}
+
 static void set_start_position(Drive *env) {
     for (int list_idx = 0; list_idx < env->num_agents; list_idx++) {
         int is_active = list_idx < env->active_agent_count;
@@ -3096,7 +3279,7 @@ static void set_start_position(Drive *env) {
         reset_agent_state(agent);
         generate_reward_coefs(env, agent);
         if (env->simulation_mode == SIMULATION_MODE_REPLAY && is_active) {
-            init_dynamics_state_from_log(env, agent);
+            init_dynamics_state_from_log(env, agent, env->init_step);
         }
     }
 }
@@ -3250,8 +3433,10 @@ void set_active_agents(Drive *env) {
     int created_agent_count = 0;
     for (int i = 0; i < env->num_total_agents && created_agent_count < max_agents; i++) {
         Agent *agent = &env->agents[i];
+        agent->log_spawn_step = env->replay_late_spawn ? first_late_log_step(env, agent) : -1;
+        bool spawns_late = agent_spawns_late(env, agent);
 
-        if (agent->log_valid[env->init_step] != 1 && !is_log_replay) {
+        if (agent->log_valid[env->init_step] != 1 && !is_log_replay && !spawns_late) {
             continue;
         }
 
@@ -3261,10 +3446,13 @@ void set_active_agents(Drive *env) {
             continue;
         }
 
-        if (filter_spawns) {
+        // a late spawn has no pose at init_step: it neither blocks nor is blocked here
+        if (spawns_late) {
+            invalidate_agent(agent);
+        } else if (filter_spawns) {
             load_pose_from_log(agent, env->init_step);
         }
-        if (filter_spawns
+        if (filter_spawns && !spawns_late
             && log_pose_overlaps_created_agent(env, agent, agent, created_agent_indices, created_agent_count)) {
             continue;
         }
@@ -3276,10 +3464,20 @@ void set_active_agents(Drive *env) {
     for (int created_idx = 0; created_idx < created_agent_count; created_idx++) {
         int i = created_agent_indices[created_idx];
         Agent *agent = &env->agents[i];
+        bool spawns_late = agent_spawns_late(env, agent);
+        if (spawns_late) {
+            load_pose_from_log(agent, agent->log_spawn_step);
+        }
+        // a late spawn's overlap is checked when it joins, not against the init poses
+        int fit_check_count = spawns_late ? 0 : created_agent_count;
         bool is_controlled = should_control_agent(env, i);
-        if (is_controlled && filter_spawns && agent->type == VEHICLE
-            && !replay_spawn_fit_for_control(env, agent, created_agent_indices, created_agent_count)) {
+        bool skips_fit_check = env->replay_sdc_skips_spawn_check && i == EGO_IDX;
+        if (is_controlled && filter_spawns && agent->type == VEHICLE && !skips_fit_check
+            && !replay_spawn_fit_for_control(env, agent, created_agent_indices, fit_check_count)) {
             is_controlled = false;
+        }
+        if (spawns_late) {
+            invalidate_agent(agent);
         }
 
         if (is_controlled) {
@@ -3323,7 +3521,7 @@ void move_expert(Drive *env, int agent_idx) {
     bool is_log_replay = (env->control_mode == CONTROL_MODE_SDC_ONLY);
 
     Agent *agent = &env->agents[agent_idx];
-    int t = env->timestep;
+    int t = expert_log_step(env, agent_idx);
     if (t < 0 || t >= agent->trajectory_size || agent->log_valid[t] == 0) {
         invalidate_agent(agent);
         return;
@@ -3479,6 +3677,9 @@ int init(Drive *env) {
         generate_traffic_light_states(env);
     }
     set_active_agents(env);
+    if (init_replay_trigger(env) != 0) {
+        return -1;
+    }
     env->logs_capacity = env->active_agent_count;
     if (env->simulation_mode == SIMULATION_MODE_REPLAY) {
         remove_bad_trajectories(env);
@@ -3488,6 +3689,10 @@ int init(Drive *env) {
 
     for (int i = 0; i < env->active_agent_count; i++) {
         Agent *agent = &env->agents[env->active_agent_indices[i]];
+        if (agent_spawns_late(env, agent)) {
+            hold_for_late_spawn(agent);
+            continue;
+        }
         if (env->goal_source == GOAL_SOURCE_GT || env->goal_source == GOAL_SOURCE_GT_MAP) {
             generate_new_goals_from_log(env, agent);
         } else if (env->goal_source == GOAL_SOURCE_MAP) {
@@ -5016,6 +5221,9 @@ void c_reset(Drive *env) {
             env->logs[x] = (Log) {0};
             int agent_idx = env->active_agent_indices[x];
             sample_erratic_flags(env, &env->agents[agent_idx]);
+            if (env->agents[agent_idx].spawn_pending) {
+                continue;
+            }
             compute_metrics(env, agent_idx, x);
             restore_goal_reached_at_reset(&env->agents[agent_idx], &env->logs[x]);
         }
@@ -5025,6 +5233,7 @@ void c_reset(Drive *env) {
     }
 
     env->timestep = env->init_step;
+    env->replay_trigger_fired_step = -1;
 
     begin_episode_rng(env);
     sample_zone_speed_limits(env);
@@ -5078,8 +5287,12 @@ void c_reset(Drive *env) {
         reset_agent_state(agent);
         sample_erratic_flags(env, agent);
         generate_reward_coefs(env, agent);
+        if (agent_spawns_late(env, agent)) {
+            hold_for_late_spawn(agent);
+            continue;
+        }
         if (agent->sim_valid == 1) {
-            init_dynamics_state_from_log(env, agent);
+            init_dynamics_state_from_log(env, agent, env->init_step);
         }
 
         if (env->goal_source == GOAL_SOURCE_GT || env->goal_source == GOAL_SOURCE_GT_MAP) {
@@ -5109,6 +5322,7 @@ void c_step(Drive *env) {
 
     env->timestep++;
 
+    fire_replay_trigger(env);
     for (int i = 0; i < env->expert_static_agent_count; i++) {
         move_expert(env, env->expert_static_agent_indices[i]);
     }
@@ -5130,6 +5344,9 @@ void c_step(Drive *env) {
         } else if (agent->controller == CONTROLLER_REPLAY && env->simulation_mode == SIMULATION_MODE_REPLAY) {
             move_expert(env, agent_idx);
         }
+    }
+    if (env->replay_late_spawn) {
+        spawn_due_late_agents(env);
     }
 
     // every agent, not only policy ones: partners' seconds_stopped is observed

@@ -218,6 +218,10 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
     int init_mode = unpack(kwargs, "init_mode");
     int control_mode = unpack(kwargs, "control_mode");
     int replay_expert_agents = unpack(kwargs, "replay_expert_agents");
+    int replay_late_spawn = unpack(kwargs, "replay_late_spawn");
+    int replay_sdc_skips_spawn_check = unpack(kwargs, "replay_sdc_skips_spawn_check");
+    int replay_trigger_agent_idx = unpack(kwargs, "replay_trigger_agent_idx");
+    float replay_trigger_distance_m = (float) unpack(kwargs, "replay_trigger_distance_m");
     int simulation_mode = unpack(kwargs, "simulation_mode");
     int init_step = unpack(kwargs, "init_step");
     int goal_source = unpack(kwargs, "goal_source");
@@ -347,6 +351,10 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->init_mode = init_mode;
         env->control_mode = control_mode;
         env->replay_expert_agents = replay_expert_agents;
+        env->replay_late_spawn = replay_late_spawn;
+        env->replay_sdc_skips_spawn_check = replay_sdc_skips_spawn_check;
+        env->replay_trigger_agent_idx = replay_trigger_agent_idx;
+        env->replay_trigger_distance_m = replay_trigger_distance_m;
         env->simulation_mode = simulation_mode;
         env->init_step = init_step;
         env->goal_source = goal_source;
@@ -618,6 +626,15 @@ static int my_init(Drive *env, PyObject *kwargs) {
         return -1;
     }
     env->replay_expert_agents = (int) unpack(kwargs, "replay_expert_agents");
+    env->replay_late_spawn = (int) unpack(kwargs, "replay_late_spawn");
+    env->replay_end_goal_spacing_m = (float) unpack(kwargs, "replay_end_goal_spacing_m");
+    if (!(env->replay_end_goal_spacing_m >= 0.0f) || !isfinite(env->replay_end_goal_spacing_m)) {
+        PyErr_SetString(PyExc_ValueError, "replay_end_goal_spacing_m must be a non-negative finite float");
+        return -1;
+    }
+    env->replay_sdc_skips_spawn_check = (int) unpack(kwargs, "replay_sdc_skips_spawn_check");
+    env->replay_trigger_agent_idx = (int) unpack(kwargs, "replay_trigger_agent_idx");
+    env->replay_trigger_distance_m = (float) unpack(kwargs, "replay_trigger_distance_m");
     env->simulation_mode = (int) unpack(kwargs, "simulation_mode");
     if (env->scripted_pedestrian_slots > 0
         && (env->simulation_mode != SIMULATION_MODE_GIGAFLOW || env->cosim_partner_slots > 0)) {

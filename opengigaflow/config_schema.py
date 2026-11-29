@@ -224,6 +224,11 @@ class DriveEnvConfig:
     non_vehicle_controller: NonVehicleController = MISSING
     pdm_horizon_s: float = _constrained_field(POSITIVE_NUMBER_CONSTRAINT)
     replay_expert_agents: int = MISSING
+    replay_late_spawn: int = MISSING
+    replay_end_goal_spacing_m: float = _constrained_field(NONNEGATIVE_NUMBER_CONSTRAINT)
+    replay_sdc_skips_spawn_check: int = MISSING
+    replay_trigger_agent_idx: int = MISSING
+    replay_trigger_distance_m: float = MISSING
     init_mode: InitMode = MISSING
     compute_eval_metrics: bool = MISSING
     eval_training_render: bool = MISSING

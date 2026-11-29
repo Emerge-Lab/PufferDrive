@@ -110,6 +110,15 @@ env:
   # Per-agent override, independent of the controllers above: agents flagged mark_as_expert
   # in the scenario data are forced to log-replay (1) or follow their controller setting (0)
   replay_expert_agents: 1
+  # Replay self-play: vehicles first logged after init_step join under policy control at their first logged pose
+  replay_late_spawn: 0
+  # Replay route goals: >0 puts all num_goals goals this far apart back from the route end (last one at the end); 0 = usual spacing
+  replay_end_goal_spacing_m: 0.0
+  # Replay self-play: the SDC is policy-controlled even where the spawn fitness check would make it static
+  replay_sdc_skips_spawn_check: 0
+  # Replay: this agent (scenario-file index, -1 = off) stays hidden until the SDC is within replay_trigger_distance_m of its first logged position, then replays its log
+  replay_trigger_agent_idx: -1
+  replay_trigger_distance_m: 0.0
   # Options: "create_all_valid", "create_controllable_types" (vehicles only, uncontrolled ones static)
   init_mode: create_all_valid
   # Enable computation of evaluation-only metrics

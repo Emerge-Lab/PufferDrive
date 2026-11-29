@@ -105,6 +105,11 @@ class Drive(opengigaflow.VecEnv):
         non_vehicle_controller="auto",
         pdm_horizon_s=4.0,
         replay_expert_agents=1,
+        replay_late_spawn=0,
+        replay_end_goal_spacing_m=0.0,
+        replay_sdc_skips_spawn_check=0,
+        replay_trigger_agent_idx=-1,
+        replay_trigger_distance_m=0.0,
         map_dir=None,
         config_only=False,
         cache_domain_share=None,
@@ -249,6 +254,29 @@ class Drive(opengigaflow.VecEnv):
         if replay_expert_agents not in (0, 1):
             raise ValueError(f"replay_expert_agents must be 0 or 1. Got: {replay_expert_agents}")
         self.replay_expert_agents = replay_expert_agents
+        if replay_late_spawn not in (0, 1):
+            raise ValueError(f"replay_late_spawn must be 0 or 1. Got: {replay_late_spawn}")
+        if replay_late_spawn and (simulation_mode != "replay" or control_mode != "control_vehicles"):
+            raise ValueError("replay_late_spawn needs simulation_mode replay and control_mode control_vehicles")
+        self.replay_late_spawn = replay_late_spawn
+        replay_end_goal_spacing_m = float(replay_end_goal_spacing_m)
+        if not math.isfinite(replay_end_goal_spacing_m) or replay_end_goal_spacing_m < 0.0:
+            raise ValueError(f"replay_end_goal_spacing_m must be a non-negative finite float. Got: {replay_end_goal_spacing_m}")
+        if replay_end_goal_spacing_m > 0.0 and (simulation_mode != "replay" or goal_source != "route"):
+            raise ValueError("replay_end_goal_spacing_m needs simulation_mode replay and goal_source route")
+        self.replay_end_goal_spacing_m = replay_end_goal_spacing_m
+        if replay_sdc_skips_spawn_check not in (0, 1):
+            raise ValueError(f"replay_sdc_skips_spawn_check must be 0 or 1. Got: {replay_sdc_skips_spawn_check}")
+        self.replay_sdc_skips_spawn_check = replay_sdc_skips_spawn_check
+        if int(replay_trigger_agent_idx) != replay_trigger_agent_idx or replay_trigger_agent_idx < -1:
+            raise ValueError(f"replay_trigger_agent_idx must be -1 (off) or an agent index. Got: {replay_trigger_agent_idx}")
+        replay_trigger_distance_m = float(replay_trigger_distance_m)
+        if replay_trigger_agent_idx >= 0 and (
+            simulation_mode != "replay" or not math.isfinite(replay_trigger_distance_m) or replay_trigger_distance_m <= 0.0
+        ):
+            raise ValueError("replay_trigger_agent_idx needs simulation_mode replay and a positive replay_trigger_distance_m")
+        self.replay_trigger_agent_idx = int(replay_trigger_agent_idx)
+        self.replay_trigger_distance_m = replay_trigger_distance_m
         self.stop_sign_behavior = infraction_behavior_values[stop_sign_behavior]
         self.use_map_cache = bool(use_map_cache)
         self.preload_map_cache = bool(preload_map_cache)
@@ -471,6 +499,10 @@ class Drive(opengigaflow.VecEnv):
             init_mode=self.init_mode,
             control_mode=self.control_mode,
             replay_expert_agents=self.replay_expert_agents,
+            replay_late_spawn=self.replay_late_spawn,
+            replay_sdc_skips_spawn_check=self.replay_sdc_skips_spawn_check,
+            replay_trigger_agent_idx=self.replay_trigger_agent_idx,
+            replay_trigger_distance_m=self.replay_trigger_distance_m,
             simulation_mode=self.simulation_mode,
             init_step=self.init_step,
             goal_source=self.goal_source,
@@ -597,6 +629,11 @@ class Drive(opengigaflow.VecEnv):
             "non_vehicle_controller": self.non_vehicle_controller,
             "pdm_horizon_s": self.pdm_horizon_s,
             "replay_expert_agents": self.replay_expert_agents,
+            "replay_late_spawn": self.replay_late_spawn,
+            "replay_end_goal_spacing_m": self.replay_end_goal_spacing_m,
+            "replay_sdc_skips_spawn_check": self.replay_sdc_skips_spawn_check,
+            "replay_trigger_agent_idx": self.replay_trigger_agent_idx,
+            "replay_trigger_distance_m": self.replay_trigger_distance_m,
             "simulation_mode": self.simulation_mode,
             "reward_conditioning": self.reward_conditioning,
             "reward_randomization": self.reward_randomization,

@@ -144,6 +144,7 @@ static const float STEERING_VALUES[NUM_STEERING_ACTIONS]
 #define REPLAY_SPAWN_LONGITUDINAL_CLEARANCE_M SPAWN_CLEARANCE_M // Gap needed to other cars in front of and behind
 #define REPLAY_MAX_CONTROLLED_LENGTH_M 6.0f                     // Longer vehicles (trucks, buses) are made static
 #define REPLAY_SPAWN_MAX_LANE_DISTANCE_M 2.5f                   // Car must be this close to a lane center line
+#define LATE_SPAWN_HEADWAY_S 1.0f // A late replay spawn waits until this time gap ahead of its logged pose is free
 
 // Scripted pedestrians: one behaviour per appearance, drawn with the PEDESTRIAN_*_PROB shares
 #define PEDESTRIAN_STATE_IDLE 0        // hidden, cooldown running

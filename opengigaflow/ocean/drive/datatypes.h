@@ -86,6 +86,8 @@ struct Agent {
 
     int stopped;                     // 0/1 -> freeze if set
     int removed;                     // 0/1 -> remove from sim if set
+    int log_spawn_step;              // replay late spawn: first valid log step after init_step, -1 if none
+    int spawn_pending;               // 0/1 -> held out of the sim (removed) until its late spawn
     int first_collision_partner_idx; // agent index of the first collision partner this episode, -1 if none
     int stop_sign_target_idx;        // traffic element being approached, -1 if none
     int stop_sign_stop_completed;    // 0/1 -> stood still inside the target's trigger box
